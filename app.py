@@ -1,0 +1,175 @@
+"""
+Streamlit front end for the football RAG system.
+
+Run:
+    streamlit run app.py
+Then open http://localhost:8501
+"""
+import os
+import re
+
+import duckdb
+import streamlit as st
+
+from answer import answer_question
+from retrieve import Retriever
+
+DUCKDB_PATH = os.getenv("DUCKDB_PATH", "data/football.duckdb")
+
+EXAMPLES = [
+    "Who scored for Germany against Costa Rica at the 2006 World Cup?",
+    "How many goals did Miroslav Klose score for Lazio in the 2012/13 season?",
+    "What is James Milner's transfer history?",
+    "Which stadium does AC Milan play in, and who is the coach?",
+    "Who won the 1998 World Cup?",
+]
+
+COVERAGE = """
+**Data:** Transfermarkt, via the Kaggle dataset *davidcariboo/player-scores*.
+
+**Coverage:** major European leagues and cups from the 2012/13 season;
+selected other leagues (MLS, Brasileirão, J1, K League, Saudi Pro League, ...) from 2024;
+World Cups and Euros. Stats such as xG, shots or passes are not included.
+
+Answers use **only** this database. Every fact is linked to its Transfermarkt page.
+"""
+
+st.set_page_config(page_title="Football RAG", page_icon="⚽", layout="wide")
+
+
+@st.cache_resource(show_spinner="Connecting to the search indexes ...")
+def get_retriever():
+    return Retriever()
+
+
+@st.cache_data
+def data_meta():
+    try:
+        con = duckdb.connect(DUCKDB_PATH, read_only=True)
+        meta = dict(con.execute("SELECT key, value FROM data_meta").fetchall())
+        con.close()
+        return meta
+    except Exception:
+        return {}
+
+
+def link_citations(answer, passages):
+    """Turn [2] into a clickable link to source 2's Transfermarkt page."""
+    def repl(m):
+        n = int(m.group(1))
+        if 1 <= n <= len(passages) and passages[n - 1].get("url"):
+            return f"[\\[{n}\\]]({passages[n - 1]['url']})"
+        return m.group(0)
+    # escape $ so Streamlit does not treat amounts as LaTeX
+    return re.sub(r"\[(\d+)\]", repl, answer.replace("$", r"\$"))
+
+
+def render_details(result):
+    """Warnings, timings and the list of sources under an answer."""
+    checks, timings, passages = result["checks"], result["timings"], result["passages"]
+
+    if checks.get("unsupported_numbers"):
+        st.warning("Could not find these numbers in the sources, please verify: "
+                   + ", ".join(checks["unsupported_numbers"]))
+    if checks.get("invalid_citations"):
+        st.warning("The answer cited sources that do not exist: "
+                   + ", ".join(map(str, checks["invalid_citations"])))
+    if checks.get("refused"):
+        st.info("This may be outside the database: it covers major European leagues and cups from "
+                "2012/13, selected other leagues (MLS, Brasileirão, J1, K League, Saudi Pro League, ...) "
+                "from 2024, and World Cups/Euros. Try rephrasing with a full player or club name.")
+    if checks.get("repaired_citations"):
+        st.info(f"{checks['repaired_citations']} citation(s) pointed to the wrong source "
+                f"and were corrected automatically.")
+    if checks.get("uncited"):
+        st.warning("This answer has no citations; treat it with caution.")
+
+    if timings:
+        st.caption(
+            f"Retrieval {timings.get('retrieval_ms', 0):.0f} ms · "
+            f"first token {timings.get('first_token_ms', 0) / 1000:.1f} s · "
+            f"total {(timings.get('retrieval_ms', 0) + timings.get('generation_ms', 0)) / 1000:.1f} s"
+        )
+
+    if not passages:
+        return
+    cited = set(checks.get("cited", []))
+    if checks.get("refused"):
+        title = f"Searched passages ({len(passages)}, none answered the question)"
+    else:
+        title = f"Sources ({len(cited)} cited of {len(passages)})"
+    with st.expander(title, expanded=not checks.get("refused")):
+        for i, p in enumerate(passages, 1):
+            mark = "✅ cited" if i in cited else "not cited"
+            st.markdown(f"**[{i}]** [{p['title']}]({p['url']}) · *{p['type']}* · {mark}")
+            with st.popover("Show passage"):
+                st.text(p["text"])
+
+
+def show_message(msg):
+    with st.chat_message(msg["role"]):
+        if msg["role"] == "user":
+            st.markdown(msg["content"])
+        else:
+            st.markdown(link_citations(msg["answer"], msg["passages"]))
+            render_details(msg)
+
+
+def ask(question, k):
+    st.session_state.messages.append({"role": "user", "content": question})
+    show_message(st.session_state.messages[-1])
+
+    with st.chat_message("assistant"):
+        placeholder = st.empty()
+        placeholder.markdown("_Searching the database ..._")
+        pieces = []
+
+        def on_token(t):
+            pieces.append(t)
+            placeholder.markdown("".join(pieces).replace("$", r"\$") + " ▌")
+
+        try:
+            result = answer_question(get_retriever(), question, k=k, on_token=on_token)
+        except Exception as e:
+            placeholder.error(f"Something went wrong: {e}. Are Ollama and Qdrant running?")
+            return
+        placeholder.markdown(link_citations(result["answer"], result["passages"]))
+        render_details(result)
+
+    st.session_state.messages.append({"role": "assistant", **result})
+
+
+# ------------------------------------------------------------------ layout
+
+if "messages" not in st.session_state:
+    st.session_state.messages = []
+
+with st.sidebar:
+    st.header("⚽ Football RAG")
+    st.markdown(COVERAGE)
+    meta = data_meta()
+    if meta.get("downloaded_at"):
+        st.caption(f"Data snapshot: {meta['downloaded_at']}")
+
+    k = st.slider("Passages given to the model", 3, 10, 6)
+
+    st.subheader("Try an example")
+    for q in EXAMPLES:
+        if st.button(q, use_container_width=True):
+            st.session_state.pending = q
+
+    if st.button("Clear chat", type="secondary"):
+        st.session_state.messages = []
+        st.rerun()
+
+st.title("Football Q&A, grounded in Transfermarkt data")
+st.caption("Ask about players, matches, transfers or clubs. Click a [number] to open its source.")
+
+for msg in st.session_state.messages:
+    show_message(msg)
+
+question = st.chat_input("e.g. Who scored in the 2014 World Cup final?")
+if not question and st.session_state.get("pending"):
+    question = st.session_state.pop("pending")
+if question:
+    ask(question.strip(), k)

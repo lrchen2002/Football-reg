@@ -21,7 +21,7 @@ import requests
 
 from retrieve import Retriever
 
-OLLAMA_URL = os.getenv("OLLAMA_URL", "http://localhost:11434")
+OLLAMA_URL = os.getenv("OLLAMA_URL", "http://127.0.0.1:11434")
 LLM_MODEL = os.getenv("LLM_MODEL", "qwen2.5:7b")
 NUM_CTX = int(os.getenv("LLM_NUM_CTX", "8192"))  # Ollama's default 4096 can silently cut sources
 
@@ -32,10 +32,15 @@ SYSTEM_PROMPT = f"""You are a football (soccer) statistics assistant backed by a
 Rules:
 1. Answer ONLY with facts stated in the numbered sources. Never use outside knowledge, even if you are sure.
 2. After every sentence that states a fact, cite its source(s) in square brackets, e.g. [1] or [2][3].
+   The number MUST be the number of the source that contains that fact. Never cite a source just
+   because it is listed first; check which source the fact actually comes from.
 3. If the sources do not contain the answer, reply with exactly: "{REFUSAL}"
    If they answer only part of the question, answer that part and say what is missing.
 4. Copy numbers, names, dates and scores exactly as written in the sources. Do not compute new totals
    unless the question asks for it, and then show which numbers you added.
+   Career or multi-season totals: the sources may NOT include every season. Only give a total if the
+   sources clearly cover the whole period; otherwise list the seasons you have, say the total covers
+   only those seasons, and that other seasons may be missing from these sources.
 5. Seasons like "2023/24" are European seasons that start in summer 2023. A single year like "2024"
    means a calendar-year season.
 6. "Last recorded club" means the player may be retired or playing outside the covered leagues; do not
@@ -45,7 +50,11 @@ Rules:
    Count repeated items correctly (a player who scored twice scored two goals).
    For goals in a match, take the counts and minutes from the "Goal summary" line of the source.
 8. If a source says a name is not in the dataset, say exactly that; never guess the name.
-9. Keep it short: no introduction, no repetition, in English.
+   For a player's season statistics, unless the question names one competition, give the SEASON TOTAL
+   first and then the breakdown by competition, and say clearly which number belongs to which competition.
+   Mention that the total only includes competitions covered by the dataset (e.g. league cups may be missing).
+9. Keep it short: no introduction, no repetition. Answer in the same language as the question
+   (keep player, club and competition names as written in the sources).
 
 Example of a complete answer (format only, not real data):
 Source [1]: "Team A 3-1 Team B ... Goal summary: Team A 3 goals: Player X 10', 50';
@@ -59,8 +68,35 @@ CITATION = re.compile(r"\[(\d+)\]")
 NUMBER = re.compile(r"\d[\d,.]*")
 
 
+def prompt_text(passage):
+    """Passage text as shown to the LLM.
+
+    For player-season passages the season total is moved right under the title,
+    so the model reads the total before the per-competition lines (a 7B model
+    tends to answer with the first number it sees). The stored passage and its
+    embedding are unchanged.
+    """
+    text = passage["text"]
+    if passage.get("type") != "player_season":
+        return text
+    lines = text.split("\n")
+    totals = [l for l in lines if l.startswith("Season total")]
+    if not totals:
+        return text
+    rest = [l for l in lines if not l.startswith("Season total")]
+    # Name the club in the total line when the player had only one club that season:
+    # questions say "for Manchester United", and the model otherwise picks the first
+    # line mentioning that club (usually just the league).
+    clubs = {m.group(1) for l in rest if (m := re.match(r"- .+? with (.+?): ", l))}
+    head, _, stats = totals[0].partition(": ")
+    name = head.replace("Season total for", "").strip()
+    club_txt = f" with {next(iter(clubs))}" if len(clubs) == 1 else ""
+    total = f"SEASON TOTAL for {name}{club_txt} (all competitions in the dataset): {stats}"
+    return "\n".join([rest[0], total] + rest[1:])
+
+
 def build_messages(question, passages):
-    sources = "\n\n".join(f"[{i}] {p['text']}" for i, p in enumerate(passages, 1))
+    sources = "\n\n".join(f"Source [{i}]:\n{prompt_text(p)}" for i, p in enumerate(passages, 1))
     user = (f"Sources:\n\n{sources}\n\n"
             f"Question: {question}\n\n"
             f"Answer using only the sources above and cite them like [1].")
@@ -99,6 +135,68 @@ def numbers_in(text):
         n = n.lstrip("0") or "0"
         found.add(n)
     return found
+
+
+STOPWORDS = set("""the and for with from that this was were has had have his her its their into
+than then there what which who whom when where while about after before over under also only
+not but are been being season goals goal match club player players team fee""".split())
+WORD = re.compile(r"[a-zà-ÿ]{3,}")
+SEGMENT = re.compile(r"[^\n]+?(?:(?<=[.!?])(?=\s)|$)", re.M)
+
+
+def key_terms(text):
+    """Numbers and content words used to compare a sentence with a source."""
+    lowered = CITATION.sub("", text).lower()
+    words = {w for w in WORD.findall(lowered) if w not in STOPWORDS}
+    return words | numbers_in(lowered)
+
+
+def repair_citations(answer, passages, margin=0.25):
+    """Re-point citations whose source does not contain the sentence's facts.
+
+    For each sentence with citations: if the cited source shares few of the
+    sentence's numbers/words and another source shares clearly more, cite that
+    one instead. Returns (new_answer, number_of_repairs).
+    """
+    if not passages:
+        return answer, 0
+    source_terms = [key_terms(p["text"]) for p in passages]
+    repairs = 0
+
+    def fix(segment):
+        nonlocal repairs
+        cited = [int(n) for n in CITATION.findall(segment)]
+        terms = key_terms(segment)
+        if not cited or not terms:
+            return segment
+        coverage = [len(terms & st) / len(terms) for st in source_terms]
+        best = max(range(len(passages)), key=lambda i: coverage[i])
+        cited_cov = max((coverage[n - 1] for n in cited if 1 <= n <= len(passages)), default=0.0)
+        valid = [n for n in dict.fromkeys(cited) if 1 <= n <= len(passages)]
+        if coverage[best] - cited_cov >= margin and (best + 1) not in valid:
+            keep = [best + 1]                      # wrong source cited: point to the best one
+        else:
+            # several sources cited: drop those that do not contain the sentence's facts
+            keep = [n for n in valid if coverage[n - 1] >= 0.5 and coverage[n - 1] >= coverage[best] - margin]
+            keep = keep or [best + 1]
+        if keep == valid:
+            return segment
+        repairs += 1
+        fixed = re.sub(r"\s+([.!?;:。！？；：])", r"\1", CITATION.sub("", segment)).strip()
+        marks = "".join(f"[{n}]" for n in keep)
+        # put the citation before the final punctuation if there is one
+        if fixed and fixed[-1] in ".!?;:。！？；：":
+            return f"{fixed[:-1]} {marks}{fixed[-1]}"
+        return f"{fixed} {marks}"
+
+    new_lines = []
+    for line in answer.split("\n"):
+        # citations written after the sentence end ("...2 goals. [1]", "...进2球。[1]")
+        # belong to that sentence: move them in front of the punctuation first
+        line = re.sub(r"([.!?。！？；])((?:\s*\[\d+\])+)", lambda m: m.group(2).strip() + m.group(1), line)
+        parts = re.split(r"(?<=[.!?])\s+(?=\S)|(?<=[。！？；])", line)
+        new_lines.append(" ".join(fix(part).strip() for part in parts if part.strip()))
+    return "\n".join(new_lines), repairs
 
 
 def check_answer(answer, passages):
@@ -141,11 +239,18 @@ def answer_question(retriever, question, k=6, filters=None, on_token=None):
         if on_token:
             on_token(piece)
     answer = "".join(parts).strip()
+    repairs = 0
+    if REFUSAL.lower().rstrip(".") in answer.lower():
+        # a refusal must not cite anything
+        answer = re.sub(r"\s+([.!?])", r"\1", CITATION.sub("", answer)).strip()
+    else:
+        answer, repairs = repair_citations(answer, passages)
     timings["first_token_ms"] = ((first_token or time.time()) - t0) * 1000
     timings["generation_ms"] = (time.time() - t0) * 1000
 
-    return {"answer": answer, "passages": passages, "checks": check_answer(answer, passages),
-            "timings": timings}
+    checks = check_answer(answer, passages)
+    checks["repaired_citations"] = repairs
+    return {"answer": answer, "passages": passages, "checks": checks, "timings": timings}
 
 
 def main():
@@ -161,6 +266,9 @@ def main():
     print("\n")
 
     checks = result["checks"]
+    if checks.get("repaired_citations"):
+        print(f"({checks['repaired_citations']} citation(s) corrected automatically; final answer:)\n")
+        print(result["answer"] + "\n")
     print("Sources given to the model:")
     for i, p in enumerate(result["passages"], 1):
         mark = "*" if i in checks["cited"] else " "
@@ -176,7 +284,7 @@ def main():
 
     t = result["timings"]
     print(f"\nTimings: retrieval {t['retrieval_ms']:.0f} ms "
-          f"(dense {t.get('dense_ms', 0):.0f}, bm25 {t.get('bm25_ms', 0):.0f}), "
+          f"(embed {t.get('embed_ms', 0):.0f}, qdrant {t.get('qdrant_ms', 0):.0f}, bm25 {t.get('bm25_ms', 0):.0f}), "
           f"first token {t.get('first_token_ms', 0):.0f} ms, "
           f"total generation {t.get('generation_ms', 0):.0f} ms")
 
