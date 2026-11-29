@@ -273,6 +273,7 @@ def build_matches(con, lk):
 
         player_ids = set()
         goal_parts = []
+        team_goals = defaultdict(list)  # club_id -> [(label, minute)] for the goal summary
         for e in g["goals"] or []:
             team = club(lk, e["club_id"])
             scorer = pname(lk, e["player_id"])
@@ -281,9 +282,11 @@ def build_matches(con, lk):
             if "own-goal" in desc or "own goal" in desc:
                 who = scorer or "a player whose name is not in the dataset"
                 part = f"{e['minute']}' own goal by {who}, credited to {team}"
+                team_goals[e["club_id"]].append((f"own goal by {scorer}" if scorer else "own goal", e["minute"]))
             else:
                 article = "an" if team[:1].lower() in "aeiou" else "a"
                 who = scorer or f"{article} {team} player (name not in the dataset)"
+                team_goals[e["club_id"]].append((scorer or f"unnamed {team} player", e["minute"]))
                 pen = " (penalty)" if "penalty" in desc else ""
                 part = f"{e['minute']}' {who}{pen} for {team}"
                 assist = pname(lk, e["assist_id"]) if e["assist_id"] else None
@@ -291,7 +294,24 @@ def build_matches(con, lk):
                     player_ids.add(e["assist_id"])
                     part += f", assist {assist}"
             goal_parts.append(part)
-        lines.append("Goals: " + ("; ".join(goal_parts) if goal_parts else "none recorded") + ".")
+        # Pre-computed per-team summary, so the LLM can copy counts instead of counting itself.
+        def side_summary(club_id, team_name, total):
+            items = team_goals.get(club_id, [])
+            grouped = {}
+            for label, minute in items:
+                key = (label, minute) if label.startswith("unnamed") or label == "own goal" else label
+                grouped.setdefault(key, (label, []))[1].append(minute)
+            parts = [f"{label} " + ", ".join(f"{m}'" for m in minutes) for label, minutes in grouped.values()]
+            text = f"{team_name} {plural(total, 'goal')}"
+            if parts:
+                text += ": " + "; ".join(parts)
+            if total and len(items) != total:
+                text += f" (details recorded for only {len(items)} of {plural(total, 'goal')})"
+            return text
+
+        lines.append("Goal summary: " + side_summary(g["home_club_id"], home, hg) + ". "
+                     + side_summary(g["away_club_id"], away, ag) + ".")
+        lines.append("Goals in order: " + ("; ".join(goal_parts) if goal_parts else "none recorded") + ".")
 
         red_parts = [f"{r['minute']}' {pname(lk, r['player_id']) or 'a player whose name is not in the dataset'} "
                      f"({club(lk, r['club_id'])})" for r in (g["reds"] or [])]
