@@ -11,12 +11,13 @@ import re
 import duckdb
 import streamlit as st
 
-from answer import answer_question
-from retrieve import Retriever
+from pipeline import Pipeline
 
 DUCKDB_PATH = os.getenv("DUCKDB_PATH", "data/football.duckdb")
 
 EXAMPLES = [
+    "Who scored more goals for Man Utd, Antony or Sancho?",
+    "Top 5 scorers in the 2023/24 Premier League",
     "Who scored for Germany against Costa Rica at the 2006 World Cup?",
     "How many goals did Miroslav Klose score for Lazio in the 2012/13 season?",
     "What is James Milner's transfer history?",
@@ -29,7 +30,8 @@ COVERAGE = """
 
 **Coverage:** major European leagues and cups from the 2012/13 season;
 selected other leagues (MLS, Brasileirão, J1, K League, Saudi Pro League, ...) from 2024;
-World Cups and Euros. Stats such as xG, shots or passes are not included.
+World Cups and Euros. Not included: league cups, youth/reserve teams, women's football,
+and stats such as xG, shots or passes.
 
 Answers use **only** this database. Every fact is linked to its Transfermarkt page.
 """
@@ -37,9 +39,9 @@ Answers use **only** this database. Every fact is linked to its Transfermarkt pa
 st.set_page_config(page_title="Football RAG", page_icon="⚽", layout="wide")
 
 
-@st.cache_resource(show_spinner="Connecting to the search indexes ...")
-def get_retriever():
-    return Retriever()
+@st.cache_resource(show_spinner="Loading search indexes and the database ...")
+def get_pipeline():
+    return Pipeline()
 
 
 @st.cache_data
@@ -77,16 +79,29 @@ def render_details(result):
     if checks.get("refused"):
         st.info("This may be outside the database: it covers major European leagues and cups from "
                 "2012/13, selected other leagues (MLS, Brasileirão, J1, K League, Saudi Pro League, ...) "
-                "from 2024, and World Cups/Euros. Try rephrasing with a full player or club name.")
+                "from 2024, and World Cups/Euros - not league cups, youth/reserve teams or women's football. "
+                "Try rephrasing with a full player or club name.")
     if checks.get("repaired_citations"):
         st.info(f"{checks['repaired_citations']} citation(s) pointed to the wrong source "
                 f"and were corrected automatically.")
     if checks.get("uncited"):
         st.warning("This answer has no citations; treat it with caution.")
 
+    if result.get("route"):
+        how = ("database query (" + result["plan"].get("intent", "") + ")") if result["route"] == "sql" \
+            else "text search over match reports and profiles"
+        st.caption(f"Answered with: {how}")
+    if result.get("note"):
+        st.caption(result["note"])
+    if result.get("entities") or result.get("sql"):
+        with st.expander("How this was answered"):
+            for line in result.get("entities") or []:
+                st.markdown(f"- {line}")
+            if result.get("sql"):
+                st.code(result["sql"], language="sql")
     if timings:
         st.caption(
-            f"Retrieval {timings.get('retrieval_ms', 0):.0f} ms · "
+            f"Lookup {timings.get('retrieval_ms', 0):.0f} ms · "
             f"first token {timings.get('first_token_ms', 0) / 1000:.1f} s · "
             f"total {(timings.get('retrieval_ms', 0) + timings.get('generation_ms', 0)) / 1000:.1f} s"
         )
@@ -129,7 +144,7 @@ def ask(question, k):
             placeholder.markdown("".join(pieces).replace("$", r"\$") + " ▌")
 
         try:
-            result = answer_question(get_retriever(), question, k=k, on_token=on_token)
+            result = get_pipeline().ask(question, k=k, on_token=on_token)
         except Exception as e:
             placeholder.error(f"Something went wrong: {e}. Are Ollama and Qdrant running?")
             return

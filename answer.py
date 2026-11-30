@@ -55,6 +55,9 @@ Rules:
    Mention that the total only includes competitions covered by the dataset (e.g. league cups may be missing).
 9. Keep it short: no introduction, no repetition. Answer in the same language as the question
    (keep player, club and competition names as written in the sources).
+10. Sources starting with "Database query result" are exact figures computed over the whole database.
+   Use their TOTAL lines for totals, comparisons and rankings, and keep their notes about which seasons
+   and competitions are covered.
 
 Example of a complete answer (format only, not real data):
 Source [1]: "Team A 3-1 Team B ... Goal summary: Team A 3 goals: Player X 10', 50';
@@ -95,9 +98,11 @@ def prompt_text(passage):
     return "\n".join([rest[0], total] + rest[1:])
 
 
-def build_messages(question, passages):
+def build_messages(question, passages, notes=None):
     sources = "\n\n".join(f"Source [{i}]:\n{prompt_text(p)}" for i, p in enumerate(passages, 1))
+    note_text = f"{notes}\n\n" if notes else ""
     user = (f"Sources:\n\n{sources}\n\n"
+            f"{note_text}"
             f"Question: {question}\n\n"
             f"Answer using only the sources above and cite them like [1].")
     return [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": user}]
@@ -217,13 +222,18 @@ def check_answer(answer, passages):
 
 
 def answer_question(retriever, question, k=6, filters=None, on_token=None):
-    """Full pipeline. on_token(text) is called for each streamed piece (for the UI)."""
+    """Retrieval + generation. on_token(text) is called for each streamed piece (for the UI)."""
     timings = {}
     t0 = time.time()
     passages, rt = retriever.search(question, k=k, filters=filters)
     timings.update(rt)
     timings["retrieval_ms"] = (time.time() - t0) * 1000
+    return generate(question, passages, on_token=on_token, timings=timings)
 
+
+def generate(question, passages, on_token=None, timings=None, notes=None):
+    """Answer from the given passages (retrieved text or SQL results), then repair and check."""
+    timings = {} if timings is None else timings
     if not passages:
         if on_token:
             on_token(REFUSAL)
@@ -232,7 +242,7 @@ def answer_question(retriever, question, k=6, filters=None, on_token=None):
     t0 = time.time()
     first_token = None
     parts = []
-    for piece in stream_chat(build_messages(question, passages)):
+    for piece in stream_chat(build_messages(question, passages, notes)):
         if first_token is None:
             first_token = time.time()
         parts.append(piece)
