@@ -261,7 +261,7 @@ ORDER BY a.player_id, g.season"""
                 if not seasons:
                     lines.append(COVERAGE_NOTE)
             passages.append(make_passage(i, "player_stats", title, url, lines))
-        return {"passages": passages, "sql": inline_sql(sql, args)}
+        return {"passages": passages, "sql": inline_sql(sql, args), "player_ids": pids}
 
     def top_players(self, ents, plan):
         metric = plan.get("metric") if plan.get("metric") in METRICS else "goals"
@@ -295,7 +295,8 @@ LIMIT ?"""
             if not seasons:
                 lines.append(COVERAGE_NOTE)
             passages.append(make_passage(rank, "top_players", f"#{rank} {name} - {label} {scope}", url, lines))
-        return {"passages": passages, "sql": inline_sql(sql, args + [limit])}
+        return {"passages": passages, "sql": inline_sql(sql, args + [limit]),
+                "player_ids": [r["player_id"] for r in rows]}
 
     def market_value_ranking(self, ents, plan):
         limit = max(1, min(int(plan.get("limit") or 10), MAX_ROWS))
@@ -327,7 +328,8 @@ LIMIT ?"""
                      f"with a market value of {money(r['market_value_in_eur'])}."]
             passages.append(make_passage(rank, "market_value", f"#{rank} {r['name']} - market value{scope}",
                                          r["url"], lines))
-        return {"passages": passages, "sql": inline_sql(sql, args + [limit])}
+        return {"passages": passages, "sql": inline_sql(sql, args + [limit]),
+                "player_ids": [r["player_id"] for r in rows]}
 
     def head_to_head(self, ents, plan):
         if len(ents["clubs"]) < 2:

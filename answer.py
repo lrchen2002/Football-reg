@@ -58,6 +58,9 @@ Rules:
 10. Sources starting with "Database query result" are exact figures computed over the whole database.
    Use their TOTAL lines for totals, comparisons and rankings, and keep their notes about which seasons
    and competitions are covered.
+11. A source starting with "Database check" explains why something asked about does not exist (e.g. a
+   player cannot play against his own club). Do NOT refuse in that case: answer what the other sources
+   show, then state the check as the answer to that part, with its citation.
 
 Example of a complete answer (format only, not real data):
 Source [1]: "Team A 3-1 Team B ... Goal summary: Team A 3 goals: Player X 10', 50';
@@ -68,6 +71,8 @@ and an 88th-minute goal was scored by a Team A player whose name is not in the d
 """
 
 CITATION = re.compile(r"\[(\d+)\]")
+# two or more capitalised words in a row: "Bukayo Saka", "Kylian Mbappé", "Real Madrid"
+PROPER_NAME = re.compile(r"\b[A-ZÀ-Ý][\w'’\-]+(?:\s+(?:de|van|der|da|dos|del|di|le|la|von)?\s*[A-ZÀ-Ý][\w'’\-]+)+")
 NUMBER = re.compile(r"\d[\d,.]*")
 
 
@@ -80,6 +85,12 @@ def prompt_text(passage):
     embedding are unchanged.
     """
     text = passage["text"]
+    if passage.get("type") == "transfers":
+        lines = text.split("\n")
+        moves = sum(1 for l in lines if l.startswith("- "))
+        cue = (f"(If the question asks for this player's transfer history, list ALL {moves} moves below in "
+               f"order, not only some of them.)")
+        return "\n".join(lines[:2] + [cue] + lines[2:])
     if passage.get("type") != "player_season":
         return text
     lines = text.split("\n")
@@ -204,6 +215,75 @@ def repair_citations(answer, passages, margin=0.25):
     return "\n".join(new_lines), repairs
 
 
+def _fold(text):
+    import unicodedata
+    text = unicodedata.normalize("NFKD", text.lower())
+    return " ".join("".join(c for c in text if not unicodedata.combining(c)).replace("ø", "o").split())
+
+
+def names_not_in_sources(answer, passages):
+    """Proper names in the answer that appear in none of the sources (e.g. a player the
+    model attached to someone else's data)."""
+    sources = _fold(" ".join(p["text"] + " " + p.get("title", "") for p in passages))
+    missing = []
+    for name in PROPER_NAME.findall(CITATION.sub("", answer)):
+        name = name.strip(" -'’")
+        words = name.split()
+        # ignore sentence starters like "The Premier League" by dropping a leading common word
+        if words and words[0].lower() in {"the", "in", "on", "at", "for", "with", "however", "this", "these", "his", "her"}:
+            words = words[1:]
+        if len(words) < 2:
+            continue
+        candidate = " ".join(words)
+        if _fold(candidate) not in sources and candidate not in missing:
+            missing.append(candidate)
+    return missing
+
+
+DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
+
+
+def incomplete_lists(answer, passages, cited):
+    """Cited transfer histories that the answer lists only partly: [(source no., listed, total)]."""
+    found = set(DATE.findall(answer))
+    result = []
+    for n in cited:
+        p = passages[n - 1]
+        if p.get("type") != "transfers":
+            continue
+        dates = [d for line in p["text"].split("\n") if line.startswith("- ") for d in DATE.findall(line)[:1]]
+        listed = sum(1 for d in dates if d in found)
+        if 2 <= listed < len(dates):
+            result.append((n, listed, len(dates)))
+    return result
+
+
+HISTORY_QUESTION = re.compile(r"transfer history|all (?:of )?(?:his |her |the )?transfers|career moves|"
+                              r"every transfer|转会(?:历史|经历|史|记录)", re.I)
+LIST_ITEM = re.compile(r"^\s*[-*•]\s+")
+
+
+def complete_lists(question, answer, passages):
+    """If a transfer-history question got only part of a cited history, replace the listed
+    moves with the full list from the source (copied verbatim). Returns (answer, fixed)."""
+    if not HISTORY_QUESTION.search(question):
+        return answer, 0
+    fixed = 0
+    cited = sorted({int(n) for n in CITATION.findall(answer) if 1 <= int(n) <= len(passages)})
+    for n, listed, total in incomplete_lists(answer, passages, cited):
+        source_moves = [l for l in passages[n - 1]["text"].split("\n") if l.startswith("- ")]
+        dates = {d for l in source_moves for d in DATE.findall(l)[:1]}
+        lines = answer.split("\n")
+        idx = [i for i, l in enumerate(lines) if LIST_ITEM.match(l) and set(DATE.findall(l)) & dates]
+        if not idx:
+            continue
+        full = source_moves[:-1] + [source_moves[-1].rstrip(".") + f". [{n}]"]
+        lines = lines[:idx[0]] + full + lines[idx[-1] + 1:]
+        answer = "\n".join(lines)
+        fixed += 1
+    return answer, fixed
+
+
 def check_answer(answer, passages):
     refused = REFUSAL.lower().rstrip(".") in answer.lower()
     cited = sorted({int(n) for n in CITATION.findall(answer)})
@@ -218,6 +298,8 @@ def check_answer(answer, passages):
 
     return {"refused": refused, "cited": valid, "invalid_citations": invalid,
             "unsupported_numbers": unsupported,
+            "unsupported_names": [] if refused else names_not_in_sources(answer, passages),
+            "incomplete_lists": [] if refused else incomplete_lists(answer, passages, valid),
             "uncited": not refused and not valid}
 
 
@@ -255,6 +337,8 @@ def generate(question, passages, on_token=None, timings=None, notes=None):
         answer = re.sub(r"\s+([.!?])", r"\1", CITATION.sub("", answer)).strip()
     else:
         answer, repairs = repair_citations(answer, passages)
+        answer, completed = complete_lists(question, answer, passages)
+        repairs += completed
     timings["first_token_ms"] = ((first_token or time.time()) - t0) * 1000
     timings["generation_ms"] = (time.time() - t0) * 1000
 

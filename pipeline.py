@@ -15,11 +15,12 @@ Quick test:
 """
 import argparse
 import json
+import re
 import time
 
 import requests
 
-from answer import LLM_MODEL, NUM_CTX, OLLAMA_URL, generate
+from answer import LLM_MODEL, NUM_CTX, OLLAMA_URL, check_answer, generate
 from entities import EntityResolver, describe, norm
 from retrieve import Retriever
 from sql_qa import SqlEngine
@@ -27,16 +28,21 @@ from sql_qa import SqlEngine
 INTENTS = ["player_stats", "top_players", "market_value_ranking", "head_to_head",
            "club_record", "other_sql", "none"]
 METRICS = ["goals", "assists", "appearances", "minutes", "yellow_cards", "red_cards"]
+FOLLOWUP_TYPES = ["match", "player_season", "player_profile", "transfers", "club", "any"]
+HYBRID_INTENTS = {"top_players", "market_value_ranking", "player_stats"}  # intents that yield players
 
 ROUTER_SCHEMA = {
     "type": "object",
     "properties": {
-        "route": {"type": "string", "enum": ["sql", "retrieval"]},
+        "route": {"type": "string", "enum": ["sql", "retrieval", "hybrid"]},
         "intent": {"type": "string", "enum": INTENTS},
         "metric": {"type": "string", "enum": METRICS},
         "limit": {"type": "integer"},
+        "sql_part": {"type": "string"},
+        "followup": {"type": "string"},
+        "followup_type": {"type": "string", "enum": FOLLOWUP_TYPES},
     },
-    "required": ["route", "intent", "metric", "limit"],
+    "required": ["route", "intent", "metric", "limit", "sql_part", "followup", "followup_type"],
 }
 
 ROUTER_PROMPT = """You route questions for a football (soccer) Q&A system that has two tools:
@@ -44,6 +50,13 @@ ROUTER_PROMPT = """You route questions for a football (soccer) Q&A system that h
 - "retrieval": text search over match reports, player profiles, transfer histories and club profiles,
   for descriptive questions (who scored in one match, where a player was born, a transfer history,
   a club's stadium or coach).
+- "hybrid": the question first needs SQL to FIND a player (a top scorer, the most valuable player, ...)
+  and then asks for details about that player that only text search has (his matches against a club,
+  his transfer history, his profile). Then also fill:
+    sql_part: the part answered by SQL, as a short question;
+    followup: what to search for about the player(s) found, e.g. "matches against Manchester City";
+    followup_type: match, player_season, player_profile, transfers, club or any.
+  For "sql" and "retrieval" use sql_part "", followup "" and followup_type "any".
 
 intent (use "none" when route is "retrieval"):
 - player_stats: goals/assists/appearances/minutes/cards of specific NAMED player(s): one season, a club,
@@ -70,7 +83,36 @@ Examples:
 "Who scored for Germany against Costa Rica in 2006?" -> retrieval, none
 "What is James Milner's transfer history?" -> retrieval, none
 "Which stadium does Inter Milan play in?" -> retrieval, none
-"Where was Klose born?" -> retrieval, none"""
+"Where was Klose born?" -> retrieval, none
+"How did the top scorer of the 2023/24 Premier League do against Manchester City?" -> hybrid, top_players,
+  goals, limit 1, sql_part "top scorer of the 2023/24 Premier League", followup "matches against
+  Manchester City", followup_type match
+"Who scored the most goals for Arsenal in 2022/23 and what is his transfer history?" -> hybrid,
+  top_players, goals, limit 1, sql_part "most goals for Arsenal in 2022/23", followup "transfer history",
+  followup_type transfers
+"Who is the most valuable player at Real Madrid and where was he born?" -> hybrid, market_value_ranking,
+  limit 1, sql_part "most valuable player at Real Madrid", followup "player profile, place of birth",
+  followup_type player_profile"""
+
+
+NON_LATIN = re.compile(r"[\u0400-\u04FF\u0600-\u06FF\u3040-\u30FF\u3400-\u9FFF\uAC00-\uD7AF]")
+
+TRANSLATE_PROMPT = """Translate the user's football (soccer) question into English.
+Write player, club and competition names in their usual English / Latin spelling as used on
+Transfermarkt (e.g. 万比萨卡 -> Aaron Wan-Bissaka, 曼联 -> Manchester United, 英超 -> Premier League).
+Keep numbers, years and seasons exactly as written (19/20 stays 19/20).
+Return JSON: {"english": "<translation>"}"""
+
+
+def merge_entities(a, b):
+    """Union of two entity results (translated question + original question)."""
+    merged = {k: list(a[k]) for k in ("players", "clubs", "competitions")}
+    for k in merged:
+        ids = {e["id"] for e in merged[k]}
+        merged[k] += [e for e in b[k] if e["id"] not in ids]
+    merged["seasons"] = a["seasons"] or b["seasons"]
+    merged["bare_years"] = a["bare_years"] if a["seasons"] else b["bare_years"]
+    return merged
 
 
 def name_notes(ents):
@@ -92,6 +134,17 @@ class Pipeline:
         self.sql = SqlEngine(self.resolver)
         self.http = requests.Session()
 
+    def translate(self, question):
+        r = self.http.post(f"{OLLAMA_URL}/api/chat", json={
+            "model": LLM_MODEL, "stream": False, "keep_alive": "30m",
+            "format": {"type": "object", "properties": {"english": {"type": "string"}}, "required": ["english"]},
+            "options": {"temperature": 0, "num_ctx": NUM_CTX},
+            "messages": [{"role": "system", "content": TRANSLATE_PROMPT},
+                         {"role": "user", "content": question}],
+        }, timeout=60)
+        r.raise_for_status()
+        return json.loads(r.json()["message"]["content"])["english"].strip()
+
     def route(self, question, ents):
         r = self.http.post(f"{OLLAMA_URL}/api/chat", json={
             "model": LLM_MODEL, "stream": False, "keep_alive": "30m", "format": ROUTER_SCHEMA,
@@ -107,57 +160,180 @@ class Pipeline:
 
     @staticmethod
     def check_plan(plan, ents):
-        """Deterministic sanity checks: an intent without the entities it needs is not runnable."""
+        """Deterministic sanity checks: an intent without the entities it needs is not runnable.
+
+        Applied to both "sql" and "hybrid" routes.
+        """
         plan = dict(plan)
-        intent = plan.get("intent")
-        if plan.get("route") != "sql":
+        route, intent = plan.get("route"), plan.get("intent")
+        if route not in ("sql", "hybrid"):
             plan.update(route="retrieval", intent="none")
             return plan
         if intent == "player_stats" and not ents["players"]:
-            plan["intent"] = "top_players" if ents["clubs"] or ents["competitions"] else "none"
+            intent = "top_players" if ents["clubs"] or ents["competitions"] else "none"
         if intent == "head_to_head" and len(ents["clubs"]) < 2:
-            plan["intent"] = "none"  # don't silently answer a different question
+            intent = "none"  # don't silently answer a different question
         if intent == "club_record" and not ents["clubs"]:
-            plan["intent"] = "none"
-        if plan["intent"] == "none":
+            intent = "none"
+        plan["intent"] = intent
+        if intent == "none":
             plan["route"] = "retrieval"
+        elif route == "hybrid" and (intent not in HYBRID_INTENTS or not plan.get("followup")):
+            plan["route"] = "sql"  # nothing to look up afterwards: plain SQL
         return plan
+
+    def follow_up(self, plan, player_ids, sql_ents, k):
+        """Second step of a hybrid question: filtered search about the players SQL found."""
+        follow_ents = self.resolver.find(plan["followup"])
+        filters = {"player_ids": player_ids}
+        if plan.get("followup_type") and plan["followup_type"] != "any":
+            filters["type"] = plan["followup_type"]
+        club_ids = [c["id"] for c in follow_ents["clubs"]]
+        if club_ids:
+            filters["club_ids"] = club_ids
+        seasons = follow_ents["seasons"] or sql_ents["seasons"]
+        if seasons and filters.get("type") in ("match", "player_season"):
+            filters["season"] = seasons
+        names = " ".join(self.resolver.players[p]["name"] for p in player_ids if p in self.resolver.players)
+        query = f"{names} {plan['followup']}".strip()
+
+        # "against club X": a match with the player and club X is only "against X" if the player
+        # was not playing FOR X. Check that in the database first (e.g. Haaland vs Manchester City).
+        notes = []
+        if filters.get("type") == "match" and club_ids:
+            own = self.clubs_played_for(player_ids, filters.get("season"))
+            for cid in [c for c in club_ids if c in own]:
+                club_name = self.resolver.clubs[cid]["name"]
+                period = (" in the " + ", ".join(f"{x}/{(x + 1) % 100:02d}" for x in filters["season"]) + " season"
+                          if filters.get("season") else "")
+                for pid in player_ids:
+                    if cid in self.clubs_played_for([pid], filters.get("season")):
+                        player = self.resolver.players[pid]
+                        notes.append({
+                            "doc_id": f"note:own_club:{pid}:{cid}", "type": "sql_result",
+                            "title": f"Database check: {player['name']} played for {club_name}",
+                            "url": player["url"], "metadata": {},
+                            "text": (f"Database check: {player['name']} played FOR {club_name}{period}, so there are "
+                                     f"no matches of {player['name']} AGAINST {club_name}{period} in the dataset."),
+                        })
+            filters["club_ids"] = [c for c in club_ids if c not in own]
+            if not filters["club_ids"]:
+                lines = [f"Follow-up search skipped: the player(s) played for "
+                         f"{', '.join(self.resolver.clubs[c]['name'] for c in club_ids)} themselves."]
+                return notes, lines
+
+        passages, _ = self.retriever.search(query, k=max(3, k - 2), filters=filters)
+        shown = {key: v for key, v in filters.items()}
+        lines = [f"Follow-up search: \"{query}\" with filters {shown}"]
+        if not passages:
+            lines.append("Follow-up search found no matching passages.")
+        return notes + passages, lines
+
+    def clubs_played_for(self, player_ids, seasons=None):
+        sql = ("SELECT DISTINCT a.player_club_id FROM appearances a JOIN games g ON g.game_id = a.game_id "
+               f"WHERE a.player_id IN ({', '.join('?' * len(player_ids))})")
+        args = list(player_ids)
+        if seasons:
+            sql += f" AND g.season IN ({', '.join('?' * len(seasons))})"
+            args += list(seasons)
+        return {r["player_club_id"] for r in self.sql.query(sql, args)}
 
     def ask(self, question, k=6, on_token=None):
         timings = {}
         t_start = time.time()
 
+        # Non-English questions: translate for entity resolution, routing and search;
+        # the original question is still used for the answer (same language as asked).
+        search_question, translation = question, None
+        if NON_LATIN.search(question):
+            t0 = time.time()
+            try:
+                translation = self.translate(question)
+                search_question = translation
+            except Exception:
+                translation = None
+            timings["translate_ms"] = (time.time() - t0) * 1000
+
         t0 = time.time()
-        ents = self.resolver.find(question)
+        ents = self.resolver.find(search_question)
+        if translation:
+            ents = merge_entities(ents, self.resolver.find(question))  # keeps the CJK name table as backup
         timings["entities_ms"] = (time.time() - t0) * 1000
 
         t0 = time.time()
         try:
-            plan = self.route(question, ents)
+            plan = self.route(search_question, ents)
         except Exception as e:
             plan = {"route": "retrieval", "intent": "none", "error": f"router failed: {e}"}
         timings["router_ms"] = (time.time() - t0) * 1000
 
         passages, sql, route, note = None, None, "retrieval", None
-        if plan["route"] == "sql":
+        extra_lines = []
+        premise_checks = []
+        if plan["route"] in ("sql", "hybrid"):
             t0 = time.time()
+            sql_question, sql_ents = search_question, ents
+            if plan["route"] == "hybrid" and plan.get("sql_part"):
+                # resolve entities of the SQL part alone, so the follow-up's club
+                # ("against Manchester City") does not filter the ranking
+                sql_question = plan["sql_part"]
+                part = self.resolver.find(sql_question)
+                if part["players"] or part["clubs"] or part["competitions"] or part["seasons"]:
+                    sql_ents = part
             try:
-                res = self.sql.run(plan["intent"], question, ents, plan)
+                res = self.sql.run(plan["intent"], sql_question, sql_ents, plan)
                 if res and res["passages"]:
                     passages, sql, route = res["passages"], res["sql"], "sql"
             except Exception as e:
                 note = f"SQL path failed, answered with text search instead ({e})"
             timings["sql_ms"] = (time.time() - t0) * 1000
 
+            if plan["route"] == "hybrid" and passages and res.get("player_ids"):
+                t0 = time.time()
+                passages = passages[:5]
+                follow, lines = self.follow_up(plan, res["player_ids"][:2], sql_ents, k)
+                passages += [p for p in follow if p["doc_id"] not in {x["doc_id"] for x in passages}]
+                premise_checks = [p for p in passages if p["doc_id"].startswith("note:")]
+                extra_lines = lines
+                route = "hybrid"
+                timings["followup_ms"] = (time.time() - t0) * 1000
+
         if passages is None:
             filters = None
-            passages, rt = self.retriever.search(question, k=k, filters=filters)
+            passages, rt = self.retriever.search(search_question, k=k, filters=filters)
             timings.update(rt)
 
         timings["retrieval_ms"] = (time.time() - t_start) * 1000  # everything before generation
-        result = generate(question, passages, on_token=on_token, timings=timings, notes=name_notes(ents))
+        notes = name_notes(ents)
+        if premise_checks:
+            refs = ", ".join(f"[{passages.index(p) + 1}]" for p in premise_checks)
+            premise = (f"Important: part of this question rests on a false premise, explained by the "
+                       f"Database check source(s) {refs}. Do not refuse: first answer the part the other "
+                       f"sources answer, then explain the Database check, with citations.")
+            notes = f"{notes}\n{premise}" if notes else premise
+        result = generate(question, passages, on_token=on_token, timings=timings, notes=notes)
+
+        if premise_checks and result["checks"]["refused"]:
+            # the model still refused: build the answer from the database facts themselves
+            parts = []
+            for i, p in enumerate(passages, 1):
+                if p in premise_checks:
+                    parts.append(f"{p['text']} [{i}]")
+                elif p["type"] == "sql_result":
+                    fact = next((l for l in p["text"].split("\n") if l.startswith(("Rank ", "TOTAL"))), None)
+                    if fact:
+                        parts.append(f"{fact.rstrip('.')} [{i}].")
+            if parts:
+                result["answer"] = " ".join(parts)
+                checks = check_answer(result["answer"], passages)
+                checks["repaired_citations"] = result["checks"].get("repaired_citations", 0)
+                checks["fallback_answer"] = True
+                result["checks"] = checks
+        entity_lines = describe(ents) + extra_lines
+        if translation:
+            entity_lines = [f"Translated question: {translation}"] + entity_lines
         result.update({"route": route, "plan": plan, "sql": sql, "note": note,
-                       "entities": describe(ents)})
+                       "entities": entity_lines})
         return result
 
 
@@ -172,7 +348,9 @@ def main():
     print("\nAnswer:\n")
     result = pipe.ask(args.question, k=args.k, on_token=lambda t: print(t, end="", flush=True))
     print("\n")
-    if result["checks"].get("repaired_citations"):
+    if result["checks"].get("fallback_answer"):
+        print("(model refused; answer built from the database facts instead:)\n" + result["answer"] + "\n")
+    elif result["checks"].get("repaired_citations"):
         print("(citations corrected; final answer:)\n" + result["answer"] + "\n")
     print("Entities:")
     for line in result["entities"]:
@@ -188,7 +366,7 @@ def main():
         print(f" {mark}[{i}] {p['title']}\n      {p['url']}")
     print("\nChecks:", {k: v for k, v in result["checks"].items() if k != "cited"})
     t = result["timings"]
-    print(f"Timings: entities {t.get('entities_ms', 0):.0f} ms, router {t.get('router_ms', 0):.0f} ms, "
+    print(f"Timings: translate {t.get('translate_ms', 0):.0f} ms, entities {t.get('entities_ms', 0):.0f} ms, router {t.get('router_ms', 0):.0f} ms, "
           f"sql {t.get('sql_ms', 0):.0f} ms, lookup total {t.get('retrieval_ms', 0):.0f} ms, "
           f"first token {t.get('first_token_ms', 0):.0f} ms, total {(time.time() - t0) * 1000:.0f} ms")
 

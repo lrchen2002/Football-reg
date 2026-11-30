@@ -73,6 +73,11 @@ def render_details(result):
     if checks.get("unsupported_numbers"):
         st.warning("Could not find these numbers in the sources, please verify: "
                    + ", ".join(checks["unsupported_numbers"]))
+    if checks.get("unsupported_names"):
+        st.error("These names do not appear in any source; this part of the answer may be wrong: "
+                 + ", ".join(checks["unsupported_names"]))
+    for n, listed, total in checks.get("incomplete_lists", []):
+        st.info(f"The answer lists only {listed} of {total} transfers; the full history is in source [{n}].")
     if checks.get("invalid_citations"):
         st.warning("The answer cited sources that do not exist: "
                    + ", ".join(map(str, checks["invalid_citations"])))
@@ -89,8 +94,9 @@ def render_details(result):
         st.warning("This answer has no citations; treat it with caution.")
 
     if result.get("route"):
-        how = ("database query (" + result["plan"].get("intent", "") + ")") if result["route"] == "sql" \
-            else "text search over match reports and profiles"
+        how = {"sql": "database query (" + result["plan"].get("intent", "") + ")",
+               "hybrid": "database query (" + result["plan"].get("intent", "") + ") + filtered text search",
+               }.get(result["route"], "text search over match reports and profiles")
         st.caption(f"Answered with: {how}")
     if result.get("note"):
         st.caption(result["note"])
