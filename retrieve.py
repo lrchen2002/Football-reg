@@ -37,9 +37,9 @@ LIMIT ?
 """
 
 
-SEASON_LONG = re.compile(r"\b((?:19|20)\d{2})\s*[/\-–]\s*((?:19|20)?\d{2})\b")
+SEASON_LONG = re.compile(r"(?<!\d)((?:19|20)\d{2})\s*[/\-–]\s*((?:19|20)?\d{2})(?!\d)")
 SEASON_SHORT = re.compile(r"(?<![\d/])(\d{2})/(\d{2})(?![\d/])")
-YEAR = re.compile(r"\b((?:19|20)\d{2})\b")
+YEAR = re.compile(r"(?<!\d)((?:19|20)\d{2})(?!\d)")
 
 
 def seasons_in_query(query):

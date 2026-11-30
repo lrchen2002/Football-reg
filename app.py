@@ -79,7 +79,8 @@ def render_details(result):
     if checks.get("refused"):
         st.info("This may be outside the database: it covers major European leagues and cups from "
                 "2012/13, selected other leagues (MLS, Brasileirão, J1, K League, Saudi Pro League, ...) "
-                "from 2024, and World Cups/Euros - not league cups, youth/reserve teams or women's football. "
+                "from 2024, and World Cups/Euros - not league cups, youth/reserve teams or women's football, "
+                "and no detailed stats such as tackles, shots or xG. "
                 "Try rephrasing with a full player or club name.")
     if checks.get("repaired_citations"):
         st.info(f"{checks['repaired_citations']} citation(s) pointed to the wrong source "
@@ -93,9 +94,10 @@ def render_details(result):
         st.caption(f"Answered with: {how}")
     if result.get("note"):
         st.caption(result["note"])
-    if result.get("entities") or result.get("sql"):
+    recognised = [l for l in (result.get("entities") or []) if not l.startswith("(no ")]
+    if recognised or result.get("sql"):
         with st.expander("How this was answered"):
-            for line in result.get("entities") or []:
+            for line in recognised:
                 st.markdown(f"- {line}")
             if result.get("sql"):
                 st.code(result["sql"], language="sql")

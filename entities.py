@@ -84,6 +84,21 @@ COMPETITION_ALIASES = {
     "brasileirao": ("campeonato-brasileiro-serie-a", None),
 }
 
+# Chinese names (matched on the raw question, before normalisation drops CJK characters)
+CJK_CLUBS = {
+    "曼联": "manchester united", "曼城": "manchester city", "利物浦": "liverpool", "阿森纳": "arsenal",
+    "切尔西": "chelsea", "热刺": "tottenham", "纽卡斯尔": "newcastle", "阿斯顿维拉": "aston villa",
+    "皇马": "real madrid", "皇家马德里": "real madrid", "巴萨": "barcelona", "巴塞罗那": "barcelona",
+    "马竞": "atletico", "拜仁": "bayern", "多特蒙德": "dortmund", "多特": "dortmund", "勒沃库森": "leverkusen",
+    "尤文": "juventus", "尤文图斯": "juventus", "国际米兰": "inter", "国米": "inter", "AC米兰": "ac milan",
+    "那不勒斯": "napoli", "罗马": "roma", "巴黎圣日耳曼": "paris saint germain", "巴黎": "paris saint germain",
+}
+CJK_COMPETITIONS = {
+    "英超": "premier league", "西甲": "la liga", "意甲": "serie a", "德甲": "bundesliga", "法甲": "ligue 1",
+    "欧冠": "champions league", "欧联": "europa league", "足总杯": "fa cup", "世界杯": "world cup",
+    "欧洲杯": "euro",
+}
+
 # Words dropped from club names to create short aliases ("SS Lazio S.p.A." -> "lazio").
 CLUB_NOISE = set("""
 fc cf ac afc sc ssc as ss us sv vfb vfl tsg rc rcd cd ud sd ca se ec fk sk nk bk if ik
@@ -343,6 +358,24 @@ class EntityResolver:
             ids = self._fuzzy_player(span, cutoff, club_ids_so_far())
             if ids:
                 take(i, j, "player", ids)
+
+        # Chinese names: longest first, so 皇家马德里 wins over shorter overlaps
+        cjk_hits = []
+        for table, kind in ((CJK_COMPETITIONS, "competition"), (CJK_CLUBS, "club")):
+            for zh in sorted(table, key=len, reverse=True):
+                pos = question.find(zh)
+                if pos >= 0 and not any(a <= pos < b for a, b, _ in cjk_hits):
+                    cjk_hits.append((pos, pos + len(zh), (kind, table[zh], zh)))
+        for pos, _, (kind, key, zh) in cjk_hits:
+            if kind == "competition" and key in self.comp_alias:
+                found.append((-1000 + pos, "competition", self.comp_alias[key], zh))
+            elif kind == "club":
+                ids = self.club_alias.get(key)
+                if not ids:
+                    pattern = re.compile(rf"\b{re.escape(key)}\b")
+                    ids = {cid for cid, c in self.clubs.items() if pattern.search(norm(c["name"]))}
+                if ids:
+                    found.append((-1000 + pos, "club", ids, zh))
 
         found.sort(key=lambda f: f[0])
         result = {"players": [], "clubs": [], "competitions": []}
