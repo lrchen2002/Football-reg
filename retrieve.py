@@ -42,24 +42,67 @@ SEASON_SHORT = re.compile(r"(?<![\d/])(\d{2})/(\d{2})(?![\d/])")
 YEAR = re.compile(r"(?<!\d)((?:19|20)\d{2})(?!\d)")
 
 
-def seasons_in_query(query):
-    """Season ids (start year) mentioned in a question.
+MAX_SEASON = 2030  # open ranges ("since 2013/14") end here; SQL clips to the latest season in the data
+SINCE = re.compile(r"\b(?:since|from|after|starting(?: in| from)?)\s+(?:the\s+)?$", re.I)
 
-    '2019/20', '2019-20', '2019/2020', '19/20' -> {2019}
-    a bare year like '2014' is ambiguous (European season or calendar year),
-    so it allows both neighbouring seasons: {2013, 2014}.
+
+def season_spec(query):
+    """Seasons mentioned in a question, as (season ids, ambiguous bare years).
+
+    '2019/20', '2019-20', '2019/2020', '19/20'      -> [2019]
+    'since 2013/14', 'from 2013/14'                -> 2013 .. MAX_SEASON
+    'between 2015/16 and 2018/19', 'from X to Y'   -> 2015 .. 2018
+    a bare year '2014' is ambiguous (European season or calendar year) -> [2013, 2014]
     """
-    seasons = set()
-    for start, end in SEASON_LONG.findall(query):
+    mentions = []
+    for m in SEASON_LONG.finditer(query):
+        start, end = m.groups()
         if (int(start) + 1) % 100 == int(end[-2:]):
-            seasons.add(int(start))
-    for start, end in SEASON_SHORT.findall(query):
+            mentions.append((m.start(), int(start)))
+    for m in SEASON_SHORT.finditer(query):
+        start, end = m.groups()
         if (int(start) + 1) % 100 == int(end):
-            seasons.add(2000 + int(start))
+            mentions.append((m.start(), 2000 + int(start)))
+    bare = not mentions
+    if bare:
+        mentions = [(m.start(), int(m.group(1))) for m in YEAR.finditer(query)]
+    if not mentions:
+        return [], []
+    mentions.sort()
+
+    # closed range: "between A and B", "from A to B"
+    if len(mentions) == 2 and re.search(r"\b(?:between|from)\b", query[:mentions[0][0]], re.I) \
+            and re.search(r"\b(?:and|to|until|till)\b|[-–]", query[mentions[0][0]:mentions[1][0]], re.I):
+        a, b = sorted(s for _, s in mentions)
+        return list(range(a - 1 if bare else a, b + 1)), []
+
+    seasons, ambiguous = set(), []
+    for pos, season in mentions:
+        if SINCE.search(query[max(0, pos - 25):pos]):
+            seasons |= set(range(season - 1 if bare else season, MAX_SEASON + 1))
+        elif bare:
+            seasons |= {season - 1, season}
+            ambiguous.append(season)
+        else:
+            seasons.add(season)
+    return sorted(seasons), sorted(set(ambiguous))
+
+
+def seasons_in_query(query):
+    return set(season_spec(query)[0])
+
+
+def season_text(seasons):
+    """[2013, ..., 2030] -> 'since 2013/14'; [2015, 2016, 2017] -> 'from 2015/16 to 2017/18'."""
+    seasons = sorted(seasons)
     if not seasons:
-        for year in YEAR.findall(query):
-            seasons |= {int(year) - 1, int(year)}
-    return seasons
+        return ""
+    label = lambda x: f"{x}/{(x + 1) % 100:02d}"
+    if len(seasons) >= 3 and seasons == list(range(seasons[0], seasons[-1] + 1)):
+        if seasons[-1] >= MAX_SEASON:
+            return f"since {label(seasons[0])}"
+        return f"from {label(seasons[0])} to {label(seasons[-1])}"
+    return ", ".join(label(x) for x in seasons)
 
 
 def build_filter(filters, seasons=None):
@@ -136,7 +179,7 @@ class Retriever:
     def embed(self, text):
         r = self.http.post(f"{OLLAMA_URL}/api/embed",
                            json={"model": EMBED_MODEL, "input": [text], "truncate": True,
-                                 "keep_alive": "30m"}, timeout=60)
+                                 "keep_alive": "24h"}, timeout=300)
         r.raise_for_status()
         return r.json()["embeddings"][0]
 

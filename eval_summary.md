@@ -11,7 +11,7 @@
 
 | Latency | Median | 95th percentile |
 |---|---|---|
-| Total answer time (s) | 2.1 | 3.8 |
+| Total answer time (s) | 2.0 | 3.9 |
 | Time to first token (s) | 0.2 | 1.4 |
 
 | Route | Questions |
@@ -23,6 +23,6 @@
 | Automatic checks (answered questions) | Count |
 |---|---|
 | Answers with numbers not found in sources | 0 |
-| Answers with names not found in sources | 0 |
-| Answers where citations/lists were repaired | 3 |
-| Fallback answers built from database facts | 3 |
+| Answers with names not found in sources | 1 |
+| Answers where citations/lists were repaired | 14 |
+| Fallback answers built from database facts | 6 |

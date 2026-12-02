@@ -1,0 +1,58 @@
+# Football RAG: everything runs in containers.
+#   docker compose --profile setup run --rm setup   # once: models, database, passages, embeddings, indexes
+#   docker compose up -d                            # start the app on port 8501
+
+x-app-env: &app-env
+  OLLAMA_URL: http://ollama:11434
+  QDRANT_URL: http://qdrant:6333
+  LLM_MODEL: qwen2.5:7b
+  EMBED_MODEL: bge-m3
+  DUCKDB_PATH: data/football.duckdb
+  SEARCH_DB_PATH: data/search.duckdb
+  PASSAGES_PATH: data/passages.parquet
+  EMBED_DIR: data/embeddings
+
+services:
+  ollama:
+    image: ollama/ollama:latest
+    environment:
+      OLLAMA_KEEP_ALIVE: 24h          # keep models in GPU memory between questions
+    volumes:
+      - ollama:/root/.ollama
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    restart: unless-stopped           # internal only: no ports published
+
+  qdrant:
+    image: qdrant/qdrant:v1.20.2      # same version as development
+    volumes:
+      - qdrant:/qdrant/storage
+    restart: unless-stopped           # internal only: no ports published
+
+  app:
+    build: .
+    ports:
+      - "8501:8501"                   # the only public port
+    environment: *app-env
+    volumes:
+      - ./data:/app/data
+    depends_on: [ollama, qdrant]
+    restart: unless-stopped
+
+  setup:
+    build: .
+    command: python setup_all.py
+    environment: *app-env
+    volumes:
+      - ./data:/app/data
+    depends_on: [ollama, qdrant]
+    profiles: ["setup"]
+
+volumes:
+  ollama:
+  qdrant:

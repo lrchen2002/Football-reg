@@ -53,7 +53,9 @@ Rules:
    For a player's season statistics, unless the question names one competition, give the SEASON TOTAL
    first and then the breakdown by competition, and say clearly which number belongs to which competition.
    Mention that the total only includes competitions covered by the dataset (e.g. league cups may be missing).
-9. Keep it short: no introduction, no repetition. Answer in the same language as the question
+9. Keep it short: no introduction, no repetition, no LaTeX or math notation (write plain text).
+   Do not compute averages or rates yourself: use the "Per appearance" figures given in the sources.
+   Answer in the same language as the question
    (keep player, club and competition names as written in the sources).
 10. Sources starting with "Database query result" are exact figures computed over the whole database.
    Use their TOTAL lines for totals, comparisons and rankings, and keep their notes about which seasons
@@ -123,7 +125,7 @@ def stream_chat(messages):
     """Yield the answer piece by piece as the model generates it."""
     with requests.post(
         f"{OLLAMA_URL}/api/chat",
-        json={"model": LLM_MODEL, "messages": messages, "stream": True, "keep_alive": "30m",
+        json={"model": LLM_MODEL, "messages": messages, "stream": True, "keep_alive": "24h",
               "options": {"temperature": 0, "num_ctx": NUM_CTX}},
         stream=True, timeout=300,
     ) as r:
@@ -195,6 +197,11 @@ def repair_citations(answer, passages, margin=0.25):
             # several sources cited: drop those that do not contain the sentence's facts
             keep = [n for n in valid if coverage[n - 1] >= 0.5 and coverage[n - 1] >= coverage[best] - margin]
             keep = keep or [best + 1]
+        # a comparison draws on several sources: cite every source that clearly supports it
+        supporting = [i + 1 for i in range(len(passages))
+                      if coverage[i] >= 0.4 and coverage[i] >= coverage[best] - 0.1]
+        if len(supporting) > 1 and set(keep) & set(supporting):
+            keep = sorted(set(keep) | set(supporting))
         if keep == valid:
             return segment
         repairs += 1
@@ -228,7 +235,8 @@ def names_not_in_sources(answer, passages):
     missing = []
     for name in PROPER_NAME.findall(CITATION.sub("", answer)):
         name = name.strip(" -'’")
-        words = name.split()
+        # possessives: "Manchester United's" -> "Manchester United"
+        words = [re.sub(r"['’]s$", "", w) for w in name.split()]
         # ignore sentence starters like "The Premier League" by dropping a leading common word
         if words and words[0].lower() in {"the", "in", "on", "at", "for", "with", "however", "this", "these", "his", "her"}:
             words = words[1:]

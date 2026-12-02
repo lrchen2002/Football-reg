@@ -28,6 +28,7 @@ from sqlglot.optimizer.qualify import qualify
 from answer import LLM_MODEL, NUM_CTX, OLLAMA_URL
 from build_passages import generic_season, money, plural, player_page
 from entities import describe
+from retrieve import season_text
 
 QUERY_TIMEOUT_S = 10
 MAX_ROWS = 25
@@ -40,6 +41,7 @@ COVERAGE_NOTE = (
 
 METRICS = {
     "goals": "SUM(a.goals)", "assists": "SUM(a.assists)", "appearances": "COUNT(*)",
+    "goals_and_assists": "SUM(a.goals) + SUM(a.assists)",
     "minutes": "SUM(a.minutes_played)", "yellow_cards": "SUM(a.yellow_cards)", "red_cards": "SUM(a.red_cards)",
 }
 STAT_KEYS = ("apps", "goals", "assists", "minutes", "yellows", "reds")
@@ -58,6 +60,19 @@ def stats_text(d):
         plural(d["apps"], "appearance"), plural(d["goals"], "goal"), plural(d["assists"], "assist"),
         plural(d["minutes"], "minute"), plural(d["yellows"], "yellow card"), plural(d["reds"], "red card"),
     ])
+
+
+def rates_text(d):
+    """Per-appearance figures, computed here so the LLM never has to do arithmetic."""
+    apps = d["apps"] or 0
+    if not apps:
+        return None
+    text = (f"Goals plus assists in total: {d['goals'] + d['assists']}. "
+            f"Per appearance: {d['goals'] / apps:.2f} goals, {d['assists'] / apps:.2f} assists, "
+            f"{(d['goals'] + d['assists']) / apps:.2f} goals plus assists")
+    if d["goals"]:
+        text += f"; one goal every {d['minutes'] / d['goals']:.0f} minutes"
+    return text + "."
 
 
 def add_up(rows):
@@ -158,8 +173,11 @@ class SqlEngine:
         parts.append("in " + " / ".join(self.comp_name(c) for c in comp_ids) if comp_ids
                      else "in all competitions in the dataset")
         if seasons:
-            labels = ", ".join(generic_season(s) for s in seasons)
-            parts.append(f"in the {labels} season" + ("s" if len(seasons) > 1 else ""))
+            text = season_text(seasons)
+            if text.startswith(("since", "from")):
+                parts.append(text)
+            else:
+                parts.append(f"in the {text} season" + ("s" if len(seasons) > 1 else ""))
         return " ".join(parts)
 
     def pick_seasons(self, ents, comp_ids):
@@ -238,6 +256,7 @@ ORDER BY a.player_id, g.season"""
                                               f"dataset; earlier seasons are not covered)")
                 lines = ["Database query result (exact totals over every matching match in the dataset):",
                          f"TOTAL for {p['name']} {scope}{covered}: {stats_text(total)}.",
+                         rates_text(total),
                          f"Seasons with appearances in this result: {period}."]
                 if len(by_season) > 1:
                     lines.append("By season: " + "; ".join(
@@ -272,14 +291,15 @@ ORDER BY a.player_id, g.season"""
         cond = " AND ".join(where) or "TRUE"
         sql = f"""
 SELECT a.player_id, any_value(a.player_name) AS name, {METRICS[metric]} AS value,
-       COUNT(*) AS apps, list(DISTINCT a.player_club_id) AS clubs
+       COUNT(*) AS apps, SUM(a.goals) AS goals, SUM(a.assists) AS assists,
+       list(DISTINCT a.player_club_id) AS clubs
 FROM appearances a JOIN games g ON g.game_id = a.game_id
 WHERE {cond}
 GROUP BY a.player_id
 ORDER BY value DESC, apps ASC
 LIMIT ?"""
         rows = self.query(sql, args + [limit])
-        label = metric.replace("_", " ")
+        label = "goals and assists combined" if metric == "goals_and_assists" else metric.replace("_", " ")
         scope = self.scope(club_ids, comp_ids, seasons)
         passages = []
         for rank, r in enumerate(rows, 1):
@@ -290,7 +310,8 @@ LIMIT ?"""
                 url = player_page(url, "leistungsdaten", seasons[0])
             clubs = ", ".join(self.club_name(c) for c in (r["clubs"] or []))
             lines = [f"Database query result: ranking of players by {label} {scope} (exact counts).",
-                     f"Rank {rank}: {name} ({clubs}) with {r['value']} {label} in "
+                     f"Rank {rank}: {name} ({clubs}) with {r['value']} {label} "
+                     f"({plural(r['goals'], 'goal')}, {plural(r['assists'], 'assist')}) in "
                      f"{plural(r['apps'], 'appearance')}.", note]
             if not seasons:
                 lines.append(COVERAGE_NOTE)
@@ -432,6 +453,47 @@ ORDER BY g.season, played DESC"""
                                           club.get("url"), lines)],
                 "sql": inline_sql(sql, args)}
 
+    def competition_stats(self, ents, plan):
+        """Totals for a competition (and seasons): matches, goals, yellow and red cards."""
+        comp_ids = [c["id"] for c in ents["competitions"]]
+        if not comp_ids:
+            return None
+        seasons, note = self.pick_seasons(ents, comp_ids)
+        where, args = [f"g.competition_id IN ({ph(comp_ids)})"], list(comp_ids)
+        if seasons:
+            where.append(f"g.season IN ({ph(seasons)})")
+            args += seasons
+        cond = " AND ".join(where)
+        sql = f"""
+WITH m AS (
+    SELECT g.game_id, g.home_club_goals + g.away_club_goals AS goals
+    FROM games g WHERE {cond} AND g.home_club_goals IS NOT NULL),
+c AS (
+    SELECT SUM(a.yellow_cards) AS yellow_cards, SUM(a.red_cards) AS red_cards
+    FROM appearances a JOIN games g ON g.game_id = a.game_id WHERE {cond})
+SELECT (SELECT COUNT(*) FROM m) AS matches, (SELECT SUM(goals) FROM m) AS goals,
+       c.yellow_cards, c.red_cards
+FROM c"""
+        r = self.query(sql, args + args)[0]
+        scope = " / ".join(self.comp_name(c) for c in comp_ids)
+        if seasons:
+            scope += " " + season_text(seasons)
+        url = self.r.competitions.get(comp_ids[0], {}).get("url")
+        if not r["matches"]:
+            lines = [f"Database query result: no matches found for {scope} in the dataset.", COVERAGE_NOTE]
+        else:
+            per = (r["goals"] or 0) / r["matches"]
+            lines = ["Database query result (exact counts over the dataset):",
+                     f"TOTAL for {scope}: {matches(r['matches'])}, {plural(r['goals'] or 0, 'goal')} "
+                     f"({per:.2f} per match), {plural(r['yellow_cards'] or 0, 'yellow card')}, "
+                     f"{plural(r['red_cards'] or 0, 'red card')}.",
+                     "Cards are counted from player appearance records (a second yellow counts as a red card).",
+                     note]
+            if not seasons:
+                lines.append(COVERAGE_NOTE)
+        return {"passages": [make_passage(1, "competition_stats", f"{scope} - totals", url, lines)],
+                "sql": inline_sql(sql, args + args)}
+
     # ------------------------------------------------------- free SQL
 
     def validate(self, sql):
@@ -468,7 +530,7 @@ ORDER BY g.season, played DESC"""
 
     def ask_llm_for_sql(self, messages):
         r = requests.post(f"{OLLAMA_URL}/api/chat", json={
-            "model": LLM_MODEL, "messages": messages, "stream": False, "keep_alive": "30m",
+            "model": LLM_MODEL, "messages": messages, "stream": False, "keep_alive": "24h",
             "format": {"type": "object", "properties": {"sql": {"type": "string"}}, "required": ["sql"]},
             "options": {"temperature": 0, "num_ctx": NUM_CTX},
         }, timeout=120)
@@ -512,10 +574,12 @@ ORDER BY g.season, played DESC"""
     # ------------------------------------------------------------ entry
 
     def run(self, intent, question, ents, plan):
+        # open ranges ("since 2013/14") end at the latest season in the data
+        ents = dict(ents, seasons=[x for x in ents["seasons"] if x <= self.latest_season])
         handlers = {
             "player_stats": self.player_stats, "top_players": self.top_players,
             "market_value_ranking": self.market_value_ranking, "head_to_head": self.head_to_head,
-            "club_record": self.club_record,
+            "club_record": self.club_record, "competition_stats": self.competition_stats,
         }
         if intent in handlers:
             return handlers[intent](ents, plan)

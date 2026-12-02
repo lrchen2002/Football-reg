@@ -39,9 +39,14 @@ Answers use **only** this database. Every fact is linked to its Transfermarkt pa
 st.set_page_config(page_title="Football RAG", page_icon="⚽", layout="wide")
 
 
-@st.cache_resource(show_spinner="Loading search indexes and the database ...")
+@st.cache_resource(show_spinner="Loading the models, search indexes and database (first start can take a minute) ...")
 def get_pipeline():
-    return Pipeline()
+    pipe = Pipeline()
+    try:
+        pipe.warm_up()
+    except Exception:
+        pass  # the first question will load the models instead
+    return pipe
 
 
 @st.cache_data
@@ -103,8 +108,8 @@ def render_details(result):
     recognised = [l for l in (result.get("entities") or []) if not l.startswith("(no ")]
     if recognised or result.get("sql"):
         with st.expander("How this was answered"):
-            for line in recognised:
-                st.markdown(f"- {line}")
+            if recognised:
+                st.code("\n".join(recognised), language=None)
             if result.get("sql"):
                 st.code(result["sql"], language="sql")
     if timings:
@@ -186,6 +191,7 @@ with st.sidebar:
         st.rerun()
 
 st.title("Football Q&A, grounded in Transfermarkt data")
+get_pipeline()  # load models at page load, not on the first question
 st.caption("Ask about players, matches, transfers or clubs. Click a [number] to open its source.")
 
 for msg in st.session_state.messages:

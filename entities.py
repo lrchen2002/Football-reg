@@ -24,7 +24,7 @@ from collections import defaultdict
 import duckdb
 from rapidfuzz import fuzz, process
 
-from retrieve import SEASON_LONG, SEASON_SHORT, YEAR
+from retrieve import season_spec, season_text
 
 DUCKDB_PATH = os.getenv("DUCKDB_PATH", "data/football.duckdb")
 
@@ -41,6 +41,11 @@ scorers score scores season seasons second semi show squad stadium stats statist
 tell than that the their them they this third time times title to top total transfer transfers
 trophy united value versus vs was were what when where which who whom whose why win winner wins
 with won world worth year years yellow young youngest
+result results happen happened happening beat beaten lose losing draw drew drawn average averages
+highest lowest least fewest overall compared comparison contribute contributed contributes contribution
+contributions attack attacking defence defense defending scoring assisting appearing biggest largest
+smallest longest shortest attendance stadiums manager managers coached coaching played playing plays
+goalkeeper striker midfielder defender forward winger position positions moves moved joined signed
 """.split())
 
 # nickname -> normalised full name as stored in the players table
@@ -135,23 +140,8 @@ def competition_display(slug, country, ctype):
 
 
 def season_info(question):
-    """Explicit seasons ('2019/20', '19/20') and bare years ('2024') in a question.
-
-    A bare year is ambiguous (European season ending in it, or a calendar-year
-    season), so it adds both neighbouring season ids.
-    """
-    explicit = set()
-    for start, end in SEASON_LONG.findall(question):
-        if (int(start) + 1) % 100 == int(end[-2:]):
-            explicit.add(int(start))
-    for start, end in SEASON_SHORT.findall(question):
-        if (int(start) + 1) % 100 == int(end):
-            explicit.add(2000 + int(start))
-    bare = [] if explicit else sorted({int(y) for y in YEAR.findall(question)})
-    seasons = set(explicit)
-    for y in bare:
-        seasons |= {y - 1, y}
-    return sorted(seasons), bare
+    """(season ids, ambiguous bare years); supports ranges like 'since 2013/14'."""
+    return season_spec(question)
 
 
 class EntityResolver:
@@ -163,9 +153,10 @@ class EntityResolver:
         self.players = {}
         self.player_alias = defaultdict(set)
         self.initials = defaultdict(set)
+        self.first_names = defaultdict(set)  # used only together with a club named in the question
         full_name = defaultdict(set)
-        for pid, name, last, pop, url in cur.execute("""
-            SELECT player_id, name, last_name, COALESCE(highest_market_value_in_eur, 0), url
+        for pid, name, first, last, pop, url in cur.execute("""
+            SELECT player_id, name, first_name, last_name, COALESCE(highest_market_value_in_eur, 0), url
             FROM players WHERE name IS NOT NULL
         """).fetchall():
             self.players[pid] = {"id": pid, "name": name, "url": url, "pop": pop or 0}
@@ -174,6 +165,9 @@ class EntityResolver:
                 continue
             full_name[full].add(pid)
             self.player_alias[full].add(pid)
+            first_n = norm(first)
+            if first_n and " " not in first_n and len(first_n) >= 3:
+                self.first_names[first_n].add(pid)
             last_n = norm(last)
             if last_n and last_n != full:
                 self.player_alias[last_n].add(pid)
@@ -328,18 +322,34 @@ class EntityResolver:
         for i, j, span in spans((2,)):
             if free(i, j) and edges_ok(i, j) and span in self.player_alias:
                 take(i, j, "player", self.player_alias[span])
-        # 3. single words: competitions, clubs, then players / initials
+        # 3a. single words: competitions and clubs first, so a club named anywhere in the
+        #     question can disambiguate player names
         for i, j, span in spans((1,)):
             if not free(i, j) or len(span) < 3:
                 continue
             if span in self.comp_alias:
                 take(i, j, "competition", self.comp_alias[span])
-            elif span in STOP:
+            elif span not in STOP and span in self.club_alias:
+                # a word that is both a club and a player ("everton") is read as the club when the
+                # club is a regular one in the data; otherwise the player step decides
+                big_club = max(self.clubs[c]["games"] for c in self.club_alias[span]) >= 100
+                if span not in self.player_alias or big_club:
+                    take(i, j, "club", self.club_alias[span])
+        # 3b. single words: players (surname, single-name players, first name + club, initials)
+        for i, j, span in spans((1,)):
+            if not free(i, j) or len(span) < 3 or span in STOP:
                 continue
+            clubs_now = club_ids_so_far()
+            exact = self.player_alias.get(span)
+            by_first = self._played_for(self.first_names.get(span, ()), clubs_now) if clubs_now else set()
+            if exact and (not clubs_now or self._played_for(exact, clubs_now)):
+                take(i, j, "player", exact)
+            elif by_first:  # "rasmus" + Manchester United -> Rasmus Højlund
+                take(i, j, "player", by_first)
+            elif exact:
+                take(i, j, "player", exact)
             elif span in self.club_alias:
                 take(i, j, "club", self.club_alias[span])
-            elif span in self.player_alias:
-                take(i, j, "player", self.player_alias[span])
             elif span in self.initials:
                 ids = {p for p in self.initials[span] if self.players[p]["pop"] >= 5_000_000}
                 if ids:
@@ -416,9 +426,13 @@ def describe(entities):
     for c in entities["competitions"]:
         lines.append(f"Competition: {c['name']} (competition_id='{c['id']}', matched '{c['matched']}')")
     if entities["seasons"]:
-        labels = ", ".join(f"{s} (= {s}/{(s + 1) % 100:02d})" for s in entities["seasons"])
+        seasons = entities["seasons"]
+        if len(seasons) > 3:
+            labels = f"{season_text(seasons)} (season ids {seasons[0]}-{min(seasons[-1], 2030)})"
+        else:
+            labels = ", ".join(f"{s} (= {s}/{(s + 1) % 100:02d})" for s in seasons)
         extra = " - from a bare year, so ambiguous" if entities["bare_years"] else ""
-        lines.append(f"Season ids: {labels}{extra}")
+        lines.append(f"Seasons: {labels}{extra}")
     return lines or ["(no players, clubs, competitions or seasons recognised)"]
 
 

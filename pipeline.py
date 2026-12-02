@@ -26,8 +26,8 @@ from retrieve import Retriever
 from sql_qa import SqlEngine
 
 INTENTS = ["player_stats", "top_players", "market_value_ranking", "head_to_head",
-           "club_record", "other_sql", "none"]
-METRICS = ["goals", "assists", "appearances", "minutes", "yellow_cards", "red_cards"]
+           "club_record", "competition_stats", "other_sql", "none"]
+METRICS = ["goals", "assists", "goals_and_assists", "appearances", "minutes", "yellow_cards", "red_cards"]
 FOLLOWUP_TYPES = ["match", "player_season", "player_profile", "transfers", "club", "any"]
 HYBRID_INTENTS = {"top_players", "market_value_ranking", "player_stats"}  # intents that yield players
 
@@ -66,9 +66,12 @@ intent (use "none" when route is "retrieval"):
 - market_value_ranking: most valuable players, optionally at a club or in a league.
 - head_to_head: record between two named clubs or national teams.
 - club_record: one club's results or goals over a season or competition (wins, losses, goals scored).
-- other_sql: any other count or aggregation the tables can answer (e.g. red cards in a league season,
-  biggest attendance, number of matches).
-metric: the statistic asked about (default "goals"). limit: number of items for rankings (default 10).
+- competition_stats: totals for a whole competition/league in a season: number of matches, goals,
+  yellow cards or red cards.
+- other_sql: any other count or aggregation the tables can answer (e.g. biggest attendance, the
+  match with most goals, the oldest player).
+metric: the statistic asked about (default "goals"); use "goals_and_assists" when goals and assists are
+asked about together (goal contributions). limit: number of items for rankings (default 10).
 
 Examples:
 "How many goals did Rashford score in 2017/18?" -> sql, player_stats, goals
@@ -79,7 +82,9 @@ Examples:
 "Most valuable players at Real Madrid" -> sql, market_value_ranking
 "Arsenal vs Tottenham head to head" -> sql, head_to_head
 "How many games did Liverpool win in the 2019/20 Premier League?" -> sql, club_record
-"How many red cards were given in Serie A 2021/22?" -> sql, other_sql, red_cards
+"How many red cards were given in Serie A 2021/22?" -> sql, competition_stats, red_cards
+"How many goals were scored in the 2022/23 Premier League?" -> sql, competition_stats, goals
+"Which match had the highest attendance in the 2022/23 Premier League?" -> sql, other_sql
 "Who scored for Germany against Costa Rica in 2006?" -> retrieval, none
 "What is James Milner's transfer history?" -> retrieval, none
 "Which stadium does Inter Milan play in?" -> retrieval, none
@@ -127,9 +132,9 @@ def name_notes(ents):
     return "Names in the question refer to: " + "; ".join(pairs) + "."
 
 
-METRIC_WORDS = {"goals": "goal", "assists": "assist", "appearances": "appearance", "minutes": "minute",
+METRIC_WORDS = {"goals": "goal", "goals_and_assists": "goal", "assists": "assist", "appearances": "appearance", "minutes": "minute",
                 "yellow_cards": "yellow card", "red_cards": "red card"}
-VERIFIED_INTENTS = {"player_stats", "head_to_head", "club_record"}
+VERIFIED_INTENTS = {"player_stats", "head_to_head", "club_record", "competition_stats"}
 
 
 def key_figures(plan, total_line):
@@ -142,6 +147,10 @@ def key_figures(plan, total_line):
     if intent == "head_to_head":
         head = total_line.split("Goals:")[0]
         return re.findall(r"\d+", head)
+    if intent == "competition_stats":
+        word = {"yellow_cards": "yellow card", "red_cards": "red card"}.get(plan.get("metric"), "goal")
+        m = re.search(rf"(\d[\d,]*) {word}s?\b", total_line)
+        return [m.group(1).replace(",", "")] if m else []
     if intent == "club_record":
         return [m.group(1) for m in re.finditer(r"(\d+) (?:won|drawn|lost)", total_line)]
     return []
@@ -187,32 +196,41 @@ class Pipeline:
         self.sql = SqlEngine(self.resolver)
         self.http = requests.Session()
 
+    def warm_up(self):
+        """Load both models into GPU memory now, so the first user question is not slow
+        (and the router does not time out while the model loads)."""
+        self.http.post(f"{OLLAMA_URL}/api/chat", json={
+            "model": LLM_MODEL, "messages": [{"role": "user", "content": "ok"}], "stream": False,
+            "keep_alive": "24h", "options": {"num_ctx": NUM_CTX, "num_predict": 1},
+        }, timeout=600).raise_for_status()
+        self.retriever.embed("warm up")
+
     def translate(self, question):
         r = self.http.post(f"{OLLAMA_URL}/api/chat", json={
-            "model": LLM_MODEL, "stream": False, "keep_alive": "30m",
+            "model": LLM_MODEL, "stream": False, "keep_alive": "24h",
             "format": {"type": "object", "properties": {"english": {"type": "string"}}, "required": ["english"]},
             "options": {"temperature": 0, "num_ctx": NUM_CTX},
             "messages": [{"role": "system", "content": TRANSLATE_PROMPT},
                          {"role": "user", "content": question}],
-        }, timeout=60)
+        }, timeout=180)
         r.raise_for_status()
         return json.loads(r.json()["message"]["content"])["english"].strip()
 
     def route(self, question, ents):
         r = self.http.post(f"{OLLAMA_URL}/api/chat", json={
-            "model": LLM_MODEL, "stream": False, "keep_alive": "30m", "format": ROUTER_SCHEMA,
+            "model": LLM_MODEL, "stream": False, "keep_alive": "24h", "format": ROUTER_SCHEMA,
             "options": {"temperature": 0, "num_ctx": NUM_CTX},  # same num_ctx as generation: no model reload
             "messages": [
                 {"role": "system", "content": ROUTER_PROMPT},
                 {"role": "user", "content": f"Question: {question}\nRecognised entities:\n" + "\n".join(describe(ents))},
             ],
-        }, timeout=60)
+        }, timeout=180)  # generous: the first call after a restart also loads the model
         r.raise_for_status()
         plan = json.loads(r.json()["message"]["content"])
-        return self.check_plan(plan, ents)
+        return self.check_plan(plan, ents, question)
 
     @staticmethod
-    def check_plan(plan, ents):
+    def check_plan(plan, ents, question=""):
         """Deterministic sanity checks: an intent without the entities it needs is not runnable.
 
         Applied to both "sql" and "hybrid" routes.
@@ -227,6 +245,11 @@ class Pipeline:
         if intent == "head_to_head" and len(ents["clubs"]) < 2:
             intent = "none"  # don't silently answer a different question
         if intent == "club_record" and not ents["clubs"]:
+            intent = "none"
+        if intent == "competition_stats" and not ents["competitions"]:
+            intent = "other_sql"
+        # an exact date ("on 2014-03-30") asks about one specific match: that is a match report
+        if intent in ("head_to_head", "club_record") and re.search(r"\b\d{4}-\d{2}-\d{2}\b", question):
             intent = "none"
         plan["intent"] = intent
         if intent == "none":
