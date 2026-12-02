@@ -232,6 +232,9 @@ def names_not_in_sources(answer, passages):
         # ignore sentence starters like "The Premier League" by dropping a leading common word
         if words and words[0].lower() in {"the", "in", "on", "at", "for", "with", "however", "this", "these", "his", "her"}:
             words = words[1:]
+        while words and words[-1].lower() in {"the", "in", "on", "at", "for", "with", "and", "this", "his", "her",
+                                              "however", "according", "between", "against"}:
+            words = words[:-1]
         if len(words) < 2:
             continue
         candidate = " ".join(words)

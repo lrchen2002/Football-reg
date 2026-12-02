@@ -127,6 +127,59 @@ def name_notes(ents):
     return "Names in the question refer to: " + "; ".join(pairs) + "."
 
 
+METRIC_WORDS = {"goals": "goal", "assists": "assist", "appearances": "appearance", "minutes": "minute",
+                "yellow_cards": "yellow card", "red_cards": "red card"}
+VERIFIED_INTENTS = {"player_stats", "head_to_head", "club_record"}
+
+
+def key_figures(plan, total_line):
+    """The numbers an answer MUST contain, read from a SQL TOTAL line."""
+    intent = plan.get("intent")
+    if intent == "player_stats":
+        word = METRIC_WORDS.get(plan.get("metric"), "goal")
+        m = re.search(rf"(\d[\d,]*) {word}s?\b", total_line)
+        return [m.group(1).replace(",", "")] if m else []
+    if intent == "head_to_head":
+        head = total_line.split("Goals:")[0]
+        return re.findall(r"\d+", head)
+    if intent == "club_record":
+        return [m.group(1) for m in re.finditer(r"(\d+) (?:won|drawn|lost)", total_line)]
+    return []
+
+
+def has_number(text, number):
+    return re.search(rf"(?<![\d.,]){re.escape(number)}(?!\d)", text.replace(",", "")) is not None
+
+
+def verified_answer(plan, answer, passages):
+    """If the answer misses a key figure of a SQL TOTAL line, rebuild it from the TOTAL lines.
+
+    Returns the new answer, or None when the model's answer already contains every key figure.
+    """
+    totals = []
+    for i, p in enumerate(passages, 1):
+        if p.get("type") != "sql_result":
+            continue
+        line = next((l for l in p["text"].split("\n") if l.startswith("TOTAL")), None)
+        if line:
+            totals.append((i, p, line))
+    if not totals:
+        return None
+    missing = [f for _, _, line in totals for f in key_figures(plan, line) if not has_number(answer, f)]
+    if not missing:
+        return None
+    parts = []
+    for i, p, line in totals:
+        if line.startswith("TOTAL for "):
+            sentence = line[len("TOTAL for "):]
+        else:  # "TOTAL: 25 matches: ..." -> "Arsenal FC vs Tottenham Hotspur - head to head: 25 matches: ..."
+            sentence = p["title"] + ": " + line.split(":", 1)[1].strip()
+        parts.append(f"{sentence.rstrip('.')} [{i}].")
+        notes = [l for l in p["text"].split("\n") if l.startswith(("Note:", "Coverage note:"))]
+        parts += [f"{n.rstrip('.')} [{i}]." for n in notes[:1]]
+    return " ".join(parts)
+
+
 class Pipeline:
     def __init__(self):
         self.retriever = Retriever()
@@ -313,6 +366,18 @@ class Pipeline:
             notes = f"{notes}\n{premise}" if notes else premise
         result = generate(question, passages, on_token=on_token, timings=timings, notes=notes)
 
+        if route == "sql" and plan.get("intent") in VERIFIED_INTENTS and not result["checks"]["refused"]:
+            # the SQL figures are exact: make sure the answer states them correctly.
+            # A refusal is kept: the question may ask for something the SQL result does not
+            # cover (xG, a youth team), and replacing it would answer a different question.
+            rebuilt = verified_answer(plan, result["answer"], passages)
+            if rebuilt:
+                result["answer"] = rebuilt
+                checks = check_answer(rebuilt, passages)
+                checks["repaired_citations"] = result["checks"].get("repaired_citations", 0)
+                checks["fallback_answer"] = True
+                result["checks"] = checks
+
         if premise_checks and result["checks"]["refused"]:
             # the model still refused: build the answer from the database facts themselves
             parts = []
@@ -349,7 +414,7 @@ def main():
     result = pipe.ask(args.question, k=args.k, on_token=lambda t: print(t, end="", flush=True))
     print("\n")
     if result["checks"].get("fallback_answer"):
-        print("(model refused; answer built from the database facts instead:)\n" + result["answer"] + "\n")
+        print("(answer rebuilt from the database figures:)\n" + result["answer"] + "\n")
     elif result["checks"].get("repaired_citations"):
         print("(citations corrected; final answer:)\n" + result["answer"] + "\n")
     print("Entities:")
