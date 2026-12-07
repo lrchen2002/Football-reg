@@ -303,6 +303,23 @@ class Pipeline:
         lines = [f"Follow-up search: \"{query}\" with filters {shown}"]
         if not passages:
             lines.append("Follow-up search found no matching passages.")
+            # say what is missing, so the answer can still give the SQL part
+            # ("the top scorer was X; the data has no matches of X against Y")
+            if filters.get("type") == "match" and filters.get("club_ids"):
+                period = (" in the " + ", ".join(f"{x}/{(x + 1) % 100:02d}" for x in filters["season"]) + " season"
+                          if filters.get("season") else "")
+                for pid in player_ids:
+                    player = self.resolver.players.get(pid)
+                    if not player:
+                        continue
+                    clubs = ", ".join(self.resolver.clubs[c]["name"] for c in filters["club_ids"])
+                    notes.append({
+                        "doc_id": f"note:no_matches:{pid}", "type": "sql_result",
+                        "title": f"Database check: no matches of {player['name']} against {clubs}",
+                        "url": player["url"], "metadata": {},
+                        "text": (f"Database check: the dataset has no matches in which {player['name']} played "
+                                 f"against {clubs}{period}."),
+                    })
         return notes + passages, lines
 
     def clubs_played_for(self, player_ids, seasons=None):
