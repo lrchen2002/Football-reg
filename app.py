@@ -144,6 +144,7 @@ def show_message(msg):
 
 
 def ask(question, k):
+    previous = next((m["content"] for m in reversed(st.session_state.messages) if m["role"] == "user"), None)
     st.session_state.messages.append({"role": "user", "content": question})
     show_message(st.session_state.messages[-1])
 
@@ -157,7 +158,7 @@ def ask(question, k):
             placeholder.markdown("".join(pieces).replace("$", r"\$") + " ▌")
 
         try:
-            result = get_pipeline().ask(question, k=k, on_token=on_token)
+            result = get_pipeline().ask(question, k=k, on_token=on_token, previous_question=previous)
         except Exception as e:
             placeholder.error(f"Something went wrong: {e}. Are Ollama and Qdrant running?")
             return

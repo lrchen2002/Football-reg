@@ -100,6 +100,8 @@ Examples:
   followup_type player_profile"""
 
 
+FOLLOW_UP = re.compile(r"\b(his|her|him|he|she|they|their|them|that|those|it|its|same)\b|^\s*(what|how)\s+about\b|^\s*and\b", re.I)
+
 NON_LATIN = re.compile(r"[\u0400-\u04FF\u0600-\u06FF\u3040-\u30FF\u3400-\u9FFF\uAC00-\uD7AF]")
 
 TRANSLATE_PROMPT = """Translate the user's football (soccer) question into English.
@@ -365,9 +367,26 @@ class Pipeline:
             args += list(seasons)
         return {r["player_club_id"] for r in self.sql.query(sql, args)}
 
-    def ask(self, question, k=6, on_token=None):
+    def is_follow_up(self, question):
+        """A question with a pronoun ("his assists") and no name of its own refers to the previous one."""
+        if not FOLLOW_UP.search(question):
+            return False
+        ents = self.resolver.find(question)
+        if ents["players"]:
+            return False
+        # "How did he do against Arsenal?": a person pronoun without a player name is a follow-up
+        if re.search(r"\b(his|her|him|he|she)\b", question, re.I):
+            return True
+        return not (ents["clubs"] or ents["competitions"])
+
+    def ask(self, question, k=6, on_token=None, previous_question=None):
         timings = {}
         t_start = time.time()
+        follow_up_of = None
+        if previous_question and self.is_follow_up(question):
+            # "What about his assists?" -> answer it together with the question it follows
+            follow_up_of = previous_question
+            question = f"{previous_question} {question}"
 
         # Non-English questions: translate for entity resolution, routing and search;
         # the original question is still used for the answer (same language as asked).
@@ -470,6 +489,8 @@ class Pipeline:
                 checks["fallback_answer"] = True
                 result["checks"] = checks
         entity_lines = describe(ents) + extra_lines
+        if follow_up_of:
+            entity_lines = [f"Follow-up: read together with the previous question \"{follow_up_of}\""] + entity_lines
         if translation:
             entity_lines = [f"Translated question: {translation}"] + entity_lines
         result.update({"route": route, "plan": plan, "sql": sql, "note": note,
