@@ -60,6 +60,9 @@ Rules:
 10. Sources starting with "Database query result" are exact figures computed over the whole database.
    Use their TOTAL lines for totals, comparisons and rankings, and keep their notes about which seasons
    and competitions are covered.
+12. Never call a match the opening, first, last, final, biggest or most recent one unless a source says so
+   or a "Database query result" ranks it that way. If the question asks for such a match and the sources
+   do not identify it, say that the sources do not show which match it was.
 11. A source starting with "Database check" explains why something asked about does not exist (e.g. a
    player cannot play against his own club). Do NOT refuse in that case: answer what the other sources
    show, then state the check as the answer to that part, with its citation.

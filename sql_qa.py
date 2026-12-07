@@ -124,6 +124,12 @@ Rules:
   from "Known entities". Never filter by a name when an ID is given.
 - Include the url column of the main entity when possible (players.url, clubs.url or games.url).
 - Rankings need ORDER BY; always LIMIT 25 or less.
+- "First/opening/last match" of a competition or season: ORDER BY games.date (ASC for first, DESC for last)
+  with LIMIT 1, and select date, home_club_name, away_club_name, home_club_goals, away_club_goals, url.
+  To also list the goalscorers, LEFT JOIN game_events ON game_events.game_id = games.game_id AND
+  game_events.type = 'Goals', LEFT JOIN players ON players.player_id = game_events.player_id, and select
+  game_events.minute and players.name, keeping the match columns.
+- "Biggest win": ORDER BY ABS(home_club_goals - away_club_goals) DESC.
 
 Tables (column type):
 {schema}"""

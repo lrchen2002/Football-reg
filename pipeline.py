@@ -100,6 +100,12 @@ Examples:
   followup_type player_profile"""
 
 
+# questions that need ORDER BY over matches: search cannot tell which match is "first"
+EVENT_SUPERLATIVE = re.compile(
+    r"\b(opening|first|last|latest|most\s+recent|earliest)\s+(match|game|fixture)\b"
+    r"|\b(biggest|largest|heaviest|widest)\s+(win|victory|defeat|loss|margin)\b"
+    r"|\bhighest[-\s]scoring\s+(match|game)\b", re.I)
+
 FOLLOW_UP = re.compile(r"\b(his|her|him|he|she|they|their|them|that|those|it|its|same)\b|^\s*(what|how)\s+about\b|^\s*and\b", re.I)
 
 NON_LATIN = re.compile(r"[\u0400-\u04FF\u0600-\u06FF\u3040-\u30FF\u3400-\u9FFF\uAC00-\uD7AF]")
@@ -239,6 +245,10 @@ class Pipeline:
         """
         plan = dict(plan)
         route, intent = plan.get("route"), plan.get("intent")
+        if route not in ("sql", "hybrid") and EVENT_SUPERLATIVE.search(question or ""):
+            # "opening match", "biggest win": needs ordering, which only SQL can do
+            plan.update(route="sql", intent="other_sql")
+            return plan
         if route not in ("sql", "hybrid"):
             plan.update(route="retrieval", intent="none")
             return plan
