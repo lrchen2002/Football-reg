@@ -48,6 +48,8 @@ smallest longest shortest attendance stadiums manager managers coached coaching 
 goalkeeper striker midfielder defender forward winger position positions moves moved joined signed
 assister assisters provider providers creator creators maker makers leader leaders
 keeper keepers captain captains rated rating ratings champion champions
+concede concedes conceded conceding scoring assisted assisting winning losing drawing beating
+goalscorer goalscorers clean sheet sheets penalty penalties minutes debut debuts season's
 """.split())
 
 # nickname -> normalised full name as stored in the players table
@@ -362,7 +364,7 @@ class EntityResolver:
                 continue
             if j - i == 1 and len(span) < 6:
                 continue
-            cutoff = 88 if j - i > 1 else 82
+            cutoff = 88  # single words too: common English words must not become surnames
             m = process.extractOne(span, self.club_keys, scorer=fuzz.ratio, score_cutoff=cutoff + 2)
             if m:
                 take(i, j, "club", self.club_alias[m[0]])
