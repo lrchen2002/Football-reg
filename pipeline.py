@@ -494,7 +494,8 @@ class Pipeline:
         if translation:
             entity_lines = [f"Translated question: {translation}"] + entity_lines
         result.update({"route": route, "plan": plan, "sql": sql, "note": note,
-                       "entities": entity_lines})
+                       "entities": entity_lines,
+                       "resolved_question": question})  # a follow-up includes the question it follows
         return result
 
 

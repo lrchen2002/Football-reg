@@ -144,7 +144,12 @@ def show_message(msg):
 
 
 def ask(question, k):
-    previous = next((m["content"] for m in reversed(st.session_state.messages) if m["role"] == "user"), None)
+    # the previous question as the system understood it, so chained follow-ups
+    # ("What about his assists?" then "How did he do against Tottenham?") keep the same player
+    previous = next((m.get("resolved_question") or m.get("content") for m in reversed(st.session_state.messages)
+                     if m["role"] == "assistant" and m.get("resolved_question")), None)
+    if previous is None:
+        previous = next((m["content"] for m in reversed(st.session_state.messages) if m["role"] == "user"), None)
     st.session_state.messages.append({"role": "user", "content": question})
     show_message(st.session_state.messages[-1])
 
