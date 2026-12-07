@@ -46,6 +46,8 @@ highest lowest least fewest overall compared comparison contribute contributed c
 contributions attack attacking defence defense defending scoring assisting appearing biggest largest
 smallest longest shortest attendance stadiums manager managers coached coaching played playing plays
 goalkeeper striker midfielder defender forward winger position positions moves moved joined signed
+assister assisters provider providers creator creators maker makers leader leaders
+keeper keepers captain captains rated rating ratings champion champions
 """.split())
 
 # nickname -> normalised full name as stored in the players table
