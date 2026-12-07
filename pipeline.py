@@ -374,10 +374,13 @@ class Pipeline:
         ents = self.resolver.find(question)
         if ents["players"]:
             return False
-        # "How did he do against Arsenal?": a person pronoun without a player name is a follow-up
-        if re.search(r"\b(his|her|him|he|she)\b", question, re.I):
+        # "What about ...", "How about ...", "And ..." always continue the previous question
+        if re.match(r"\s*((what|how)\s+about|and)\b", question, re.I):
             return True
-        return not (ents["clubs"] or ents["competitions"])
+        # otherwise only a question with no subject of its own ("What were his assists?") is a
+        # follow-up; one naming a club, competition or season stands on its own
+        # ("Who scored the most for Arsenal in 2022/23 and what is his transfer history?")
+        return not (ents["clubs"] or ents["competitions"] or ents["seasons"])
 
     def ask(self, question, k=6, on_token=None, previous_question=None):
         timings = {}
