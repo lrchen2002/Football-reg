@@ -339,10 +339,20 @@ class Pipeline:
                 except Exception:
                     rows = []
                 if rows and rows[0]["manager"]:
-                    note = (f"Most recent match in the data: {str(rows[0]['date'])[:10]}, managed by "
-                            f"{rows[0]['manager']}. The coach field above may be older than the match records; "
-                            f"for the current coach, use this most recent match.")
-                    p = dict(p, text=p["text"] + "\n" + note)
+                    latest, date = rows[0]["manager"], str(rows[0]["date"])[:10]
+                    lines = p["text"].split("\n")
+                    coach_idx = next((i for i, l in enumerate(lines) if l.startswith("Coach:")), None)
+                    profile_coach = lines[coach_idx][len("Coach:"):].strip().rstrip(".") if coach_idx is not None else None
+                    if profile_coach and profile_coach != latest:
+                        # put the newer information first, where a small model will read it
+                        lines[coach_idx] = (f"Manager in the most recent match ({date}): {latest}. "
+                                            f"The club profile still lists {profile_coach} as coach, "
+                                            f"which may be outdated.")
+                    elif coach_idx is not None:
+                        lines[coach_idx] = f"Coach: {latest} (also the manager in the most recent match, {date})."
+                    else:
+                        lines.insert(1, f"Manager in the most recent match ({date}): {latest}.")
+                    p = dict(p, text="\n".join(lines))
             out.append(p)
         return out
 
