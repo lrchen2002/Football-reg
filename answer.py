@@ -296,13 +296,25 @@ def complete_lists(question, answer, passages):
     return answer, fixed
 
 
+ORDINAL = re.compile(r"\b(\d+)(st|nd|rd|th)\b")
+
+
+def fix_ordinals(text):
+    """Correct ordinal suffixes written by the model ("113rd" -> "113th")."""
+    def repl(m):
+        n = int(m.group(1))
+        suffix = "th" if 10 <= n % 100 <= 20 else {1: "st", 2: "nd", 3: "rd"}.get(n % 10, "th")
+        return m.group(1) + suffix
+    return ORDINAL.sub(repl, text)
+
+
 def check_answer(answer, passages, question=""):
     refused = REFUSAL.lower().rstrip(".") in answer.lower()
     cited = sorted({int(n) for n in CITATION.findall(answer)})
     invalid = [n for n in cited if not 1 <= n <= len(passages)]
     valid = [n for n in cited if 1 <= n <= len(passages)]
 
-    answer_numbers = numbers_in(CITATION.sub("", answer))
+    answer_numbers = set() if refused else numbers_in(CITATION.sub("", answer))
     source_numbers = set()
     for p in passages:
         source_numbers |= numbers_in(p["text"])
@@ -342,7 +354,7 @@ def generate(question, passages, on_token=None, timings=None, notes=None):
         parts.append(piece)
         if on_token:
             on_token(piece)
-    answer = "".join(parts).strip()
+    answer = fix_ordinals("".join(parts).strip())
     repairs = 0
     if REFUSAL.lower().rstrip(".") in answer.lower():
         # a refusal must not cite anything
