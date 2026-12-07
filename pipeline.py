@@ -322,6 +322,30 @@ class Pipeline:
                     })
         return notes + passages, lines
 
+    def add_latest_manager(self, passages):
+        """Club profiles can list an outdated coach; match records are newer. Add the manager of
+        the club's most recent match to each club profile shown to the model (copies, so the
+        cached passages are not changed)."""
+        out = []
+        for p in passages:
+            cid = (p.get("metadata") or {}).get("club_id")
+            if p.get("type") == "club" and cid is not None:
+                try:
+                    rows = self.sql.query(
+                        "SELECT date, CASE WHEN home_club_id = ? THEN home_club_manager_name "
+                        "ELSE away_club_manager_name END AS manager FROM games "
+                        "WHERE (home_club_id = ? OR away_club_id = ?) AND home_club_goals IS NOT NULL "
+                        "ORDER BY date DESC LIMIT 1", [cid, cid, cid])
+                except Exception:
+                    rows = []
+                if rows and rows[0]["manager"]:
+                    note = (f"Most recent match in the data: {str(rows[0]['date'])[:10]}, managed by "
+                            f"{rows[0]['manager']}. The coach field above may be older than the match records; "
+                            f"for the current coach, use this most recent match.")
+                    p = dict(p, text=p["text"] + "\n" + note)
+            out.append(p)
+        return out
+
     def clubs_played_for(self, player_ids, seasons=None):
         sql = ("SELECT DISTINCT a.player_club_id FROM appearances a JOIN games g ON g.game_id = a.game_id "
                f"WHERE a.player_id IN ({', '.join('?' * len(player_ids))})")
@@ -396,6 +420,7 @@ class Pipeline:
             passages, rt = self.retriever.search(search_question, k=k, filters=filters)
             timings.update(rt)
 
+        passages = self.add_latest_manager(passages)
         timings["retrieval_ms"] = (time.time() - t_start) * 1000  # everything before generation
         notes = name_notes(ents)
         if premise_checks:
