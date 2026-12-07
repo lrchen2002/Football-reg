@@ -228,10 +228,11 @@ def _fold(text):
     return " ".join("".join(c for c in text if not unicodedata.combining(c)).replace("ø", "o").split())
 
 
-def names_not_in_sources(answer, passages):
+def names_not_in_sources(answer, passages, question=""):
     """Proper names in the answer that appear in none of the sources (e.g. a player the
-    model attached to someone else's data)."""
-    sources = _fold(" ".join(p["text"] + " " + p.get("title", "") for p in passages))
+    model attached to someone else's data). Names the user wrote in the question
+    ("Man Utd") are not invented by the model, so they are allowed too."""
+    sources = _fold(" ".join(p["text"] + " " + p.get("title", "") for p in passages) + " " + question)
     missing = []
     for name in PROPER_NAME.findall(CITATION.sub("", answer)):
         name = name.strip(" -'’")
@@ -295,7 +296,7 @@ def complete_lists(question, answer, passages):
     return answer, fixed
 
 
-def check_answer(answer, passages):
+def check_answer(answer, passages, question=""):
     refused = REFUSAL.lower().rstrip(".") in answer.lower()
     cited = sorted({int(n) for n in CITATION.findall(answer)})
     invalid = [n for n in cited if not 1 <= n <= len(passages)]
@@ -309,7 +310,7 @@ def check_answer(answer, passages):
 
     return {"refused": refused, "cited": valid, "invalid_citations": invalid,
             "unsupported_numbers": unsupported,
-            "unsupported_names": [] if refused else names_not_in_sources(answer, passages),
+            "unsupported_names": [] if refused else names_not_in_sources(answer, passages, question),
             "incomplete_lists": [] if refused else incomplete_lists(answer, passages, valid),
             "uncited": not refused and not valid}
 
@@ -330,7 +331,7 @@ def generate(question, passages, on_token=None, timings=None, notes=None):
     if not passages:
         if on_token:
             on_token(REFUSAL)
-        return {"answer": REFUSAL, "passages": [], "checks": check_answer(REFUSAL, []), "timings": timings}
+        return {"answer": REFUSAL, "passages": [], "checks": check_answer(REFUSAL, [], question), "timings": timings}
 
     t0 = time.time()
     first_token = None
@@ -353,7 +354,7 @@ def generate(question, passages, on_token=None, timings=None, notes=None):
     timings["first_token_ms"] = ((first_token or time.time()) - t0) * 1000
     timings["generation_ms"] = (time.time() - t0) * 1000
 
-    checks = check_answer(answer, passages)
+    checks = check_answer(answer, passages, question)
     checks["repaired_citations"] = repairs
     return {"answer": answer, "passages": passages, "checks": checks, "timings": timings}
 

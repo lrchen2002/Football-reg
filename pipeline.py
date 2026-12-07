@@ -396,7 +396,7 @@ class Pipeline:
             rebuilt = verified_answer(plan, result["answer"], passages)
             if rebuilt:
                 result["answer"] = rebuilt
-                checks = check_answer(rebuilt, passages)
+                checks = check_answer(rebuilt, passages, question)
                 checks["repaired_citations"] = result["checks"].get("repaired_citations", 0)
                 checks["fallback_answer"] = True
                 result["checks"] = checks
@@ -413,7 +413,7 @@ class Pipeline:
                         parts.append(f"{fact.rstrip('.')} [{i}].")
             if parts:
                 result["answer"] = " ".join(parts)
-                checks = check_answer(result["answer"], passages)
+                checks = check_answer(result["answer"], passages, question)
                 checks["repaired_citations"] = result["checks"].get("repaired_citations", 0)
                 checks["fallback_answer"] = True
                 result["checks"] = checks
