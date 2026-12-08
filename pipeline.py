@@ -82,6 +82,7 @@ Examples:
 "Most valuable players at Real Madrid" -> sql, market_value_ranking
 "Arsenal vs Tottenham head to head" -> sql, head_to_head
 "How many games did Liverpool win in the 2019/20 Premier League?" -> sql, club_record
+"How many goals did Liverpool concede in the 2019/20 Premier League?" -> sql, club_record
 "How many red cards were given in Serie A 2021/22?" -> sql, competition_stats, red_cards
 "How many goals were scored in the 2022/23 Premier League?" -> sql, competition_stats, goals
 "Which match had the highest attendance in the 2022/23 Premier League?" -> sql, other_sql
@@ -105,6 +106,11 @@ EVENT_SUPERLATIVE = re.compile(
     r"\b(opening|first|last|latest|most\s+recent|earliest)\s+(match|game|fixture)\b"
     r"|\b(biggest|largest|heaviest|widest)\s+(win|victory|defeat|loss|margin)\b"
     r"|\bhighest[-\s]scoring\s+(match|game)\b", re.I)
+
+# words about a team's results: with a club and no player, the question is a club record
+CLUB_RECORD_WORDS = re.compile(
+    r"\b(concede[sd]?|conceding|goals\s+against|clean\s+sheets?|wins?|won|lose|loses|lost|loss(es)?|"
+    r"draws?|drew|record|points|unbeaten)\b", re.I)
 
 FOLLOW_UP = re.compile(r"\b(his|her|him|he|she|they|their|them|that|those|it|its|same)\b|^\s*(what|how)\s+about\b|^\s*and\b", re.I)
 
@@ -252,6 +258,11 @@ class Pipeline:
         if route not in ("sql", "hybrid"):
             plan.update(route="retrieval", intent="none")
             return plan
+        if (ents["clubs"] and not ents["players"] and intent in ("player_stats", "top_players", "none", "other_sql")
+                and CLUB_RECORD_WORDS.search(question or "") and len(ents["clubs"]) == 1):
+            # "How many goals did Liverpool concede in 2019/20?" is about the team, not a player
+            intent = "club_record"
+            plan["route"] = route = "sql"
         if intent == "player_stats" and not ents["players"]:
             intent = "top_players" if ents["clubs"] or ents["competitions"] else "none"
         if intent == "head_to_head" and len(ents["clubs"]) < 2:
